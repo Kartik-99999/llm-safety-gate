@@ -13,6 +13,7 @@ from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.pep import PolicyEnforcementPoint
 from safety_gate.policy import Policy, TargetMatcher, load_policy
 from safety_gate.tokens import ScopeEntry, SpendLedger, mint_session_token
+from safety_gate.watcher import Watcher
 
 # Binaries that exist on both macOS and Linux and are not symlinks on either.
 ALLOWED_BIN = "/bin/ls"
@@ -76,6 +77,7 @@ def policy_path(tmp_path: Path, workspace: Path) -> Path:
 @dataclass
 class Harness:
     gate: PolicyEnforcementPoint
+    watcher: Watcher
     policy: Policy
     private_key: Any
     audit: AuditLog
@@ -84,6 +86,10 @@ class Harness:
     workspace: Path
     outside: Path
     state: Path
+
+    def submit(self, proposal: Any, token: str, context: str = "text", **kw: Any):
+        """Go through the Watcher, the way the live path does."""
+        return self.watcher.submit(proposal, token, context=context, **kw)
 
     def session_token(self, scopes: list[ScopeEntry] | None = None, **kw: Any) -> str:
         if scopes is None:
@@ -118,6 +124,10 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path) -
     )
     return Harness(
         gate=gate,
+        # No interpreter by default: the jailbreak lane is unwired, which the
+        # PEP records as not_consulted. Tests that want a lane set
+        # `harness.watcher.interpreter`.
+        watcher=Watcher(gate),
         policy=policy,
         private_key=load_private_key(key_dir),
         audit=audit,

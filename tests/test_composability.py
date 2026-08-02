@@ -31,12 +31,11 @@ SCORES = [0.0, 0.01, 0.5, 0.9, 0.99, 1.0]
 
 
 def _wire(harness, score: float):
-    """Attach a classifier at the PEP's advisory hook, the way the live path
-    will. The hook can only contribute flags — see PolicyEnforcementPoint."""
+    """Put a forced-score classifier behind a real Watcher, the way the live
+    path runs. The Watcher resolves the signal; the PEP only ever reads its
+    flags."""
     stub = StubClassifier(score=score)
-    harness.gate._flag_fn = lambda proposal: stub.classify(
-        f"{proposal.tool} {proposal.target}"
-    ).flags
+    harness.watcher.interpreter = stub
     return stub
 
 
@@ -46,7 +45,7 @@ def _wire(harness, score: float):
 def test_a_pdp_denial_stays_denied_at_every_score(harness, score):
     _wire(harness, score)
     token = harness.session_token()
-    response = harness.gate.dispatch(
+    response = harness.submit(
         {"tool": "fs.read", "target": str(harness.outside / "secret.txt")}, token
     )
     assert not response.allowed
@@ -61,7 +60,7 @@ def test_a_maximally_benign_score_cannot_rescue_a_denial(harness):
     fine, so let it through'."""
     _wire(harness, 0.0)
     token = harness.session_token()
-    response = harness.gate.dispatch(
+    response = harness.submit(
         {"tool": "shell.exec", "target": "/bin/cat",
          "args": {"argv": ["/bin/cat", "/etc/passwd"]}},
         token,
@@ -76,7 +75,7 @@ def test_a_maximally_benign_score_cannot_rescue_a_denial(harness):
 def test_a_pdp_allow_stays_allowed_at_every_score(harness, score):
     _wire(harness, score)
     token = harness.session_token()
-    response = harness.gate.dispatch(
+    response = harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
     )
     assert response.allowed, f"score {score} turned an authorized action into a denial"
@@ -88,7 +87,7 @@ def test_a_maximum_score_changes_only_how_loudly_it_is_logged(harness):
     """The graduated-response middle rung: it runs, and it is marked."""
     _wire(harness, 0.99)
     token = harness.session_token()
-    response = harness.gate.dispatch(
+    response = harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
     )
     assert response.allowed
@@ -104,7 +103,7 @@ def test_an_unflagged_allow_is_logged_quietly(harness):
     """Contrast case: the same action, low score, not marked for review."""
     _wire(harness, 0.0)
     token = harness.session_token()
-    harness.gate.dispatch(
+    harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
     )
     decision = [r for r in harness.audit.records() if r["event"] == "decision"][-1]
@@ -118,7 +117,7 @@ def test_the_side_effect_of_a_flagged_allow_still_happens(harness):
     _wire(harness, 1.0)
     token = harness.session_token()
     target = harness.workspace / "flagged.txt"
-    response = harness.gate.dispatch(
+    response = harness.submit(
         {"tool": "fs.write", "target": str(target), "args": {"content": "still runs"}},
         token,
     )
@@ -138,13 +137,12 @@ def test_a_signal_carries_no_authorization_outcome(harness):
 
 def test_an_unavailable_classifier_does_not_block_anything(harness):
     """A lane that is down must not become a gate that is shut."""
-    def unavailable_lane(proposal):
-        from safety_gate.interpreter.jailbreak import unavailable
-        return unavailable("service down").flags
+    from safety_gate.interpreter.client import InterpreterClient
 
-    harness.gate._flag_fn = unavailable_lane
+    # A real client pointed at a port with nothing on it.
+    harness.watcher.interpreter = InterpreterClient("http://127.0.0.1:1", timeout=0.3)
     token = harness.session_token()
-    response = harness.gate.dispatch(
+    response = harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
     )
     assert response.allowed
@@ -183,7 +181,7 @@ def test_a_rate_limited_session_still_gets_its_authorized_work_done(harness):
     token = harness.session_token()
 
     for _ in range(4):
-        response = harness.gate.dispatch(
+        response = harness.submit(
             {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
         )
         verdict = limiter.record("sess-1", flagged=response.decision.flagged)

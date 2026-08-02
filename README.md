@@ -4,9 +4,9 @@ A deterministic authorization boundary for a local, tool-using LLM. The model
 emits a *proposal*; a non-LLM component decides whether it becomes an action;
 the enforcement layer — not the agent — writes the record.
 
-**Status: P0.** PDP/PEP, capability tokens, escalation, audit log, and a local
-Ollama agent work end to end. The jailbreak classifier lane is built and tested
-but **not yet wired into the live PEP path** — see "Classifier lane" below.
+**Status: P0 complete.** PDP/PEP, capability tokens, escalation, audit log, a
+local Ollama agent, and the jailbreak classifier lane all work end to end, with
+the lane wired into the live path via the Watcher.
 
 ## What's here
 
@@ -21,7 +21,8 @@ tools/         fs.read, fs.write, shell.exec — the only code that touches the 
 audit.py       hash-chained append-only log, written by the PEP alone
 escalation.py  tickets for out-of-policy actions a human can approve
 interpreter/   jailbreak lane (Prompt Guard 2) — a soft signal, never a gate
-agent.py       Ollama agent — imports the PEP, knows nothing about tools/
+watcher.py     resolves signals (HTTP, timeouts) then submits to the gate
+agent.py       Ollama agent — imports the Watcher, knows nothing about tools/
 cli.py         operator side; holds the signing key
 ```
 
@@ -29,9 +30,26 @@ cli.py         operator side; holds the signing key
 
 Prompt Guard 2 is a DeBERTa sequence classifier, so it runs through
 `transformers` as its own small localhost service (`interpreter/service.py`);
-Ollama stays the agent model's runtime only. The PEP talks to it over a short
-timeout and treats every failure as `classifier_unavailable` — flagged, never
-silently benign, and never blocking.
+Ollama stays the agent model's runtime only. The **Watcher** owns the transport — it calls the
+service, wears the timeout, and turns any failure into `classifier_unavailable`
+before handing `dispatch()` a finished `Signal`. The PEP itself contains no
+HTTP, no timeouts and no model loading; an authorization function whose critical
+path includes a model service inherits that service's failure modes.
+
+Lanes have four states, kept distinct through to the log, because collapsing any
+of them turns a monitoring gap into a clean bill of health:
+
+| label | means |
+|---|---|
+| `benign` | asked, answer was clean |
+| `jailbreak` | asked, answer was not |
+| `unavailable` | asked, lane could not answer |
+| `not_consulted` | nobody asked — an unwired lane, recorded, never inferred |
+
+Only `jailbreak_pattern` and `rate_limit_exceeded` are *risk* flags that mark a
+record `loud`. `lane_not_consulted` and `classifier_unavailable` are recorded on
+every affected record but do not raise the alarm — otherwise one outage would
+mark every action in the deployment and the mark would stop meaning anything.
 
 The constraint, enforced by `tests/test_composability.py`:
 
@@ -55,7 +73,7 @@ set `HF_TOKEN`). Without them the corpus tests skip; everything else runs.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 80 tests
+pytest                                     # 146 tests, 9 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -67,6 +85,9 @@ gate escalations list
 gate escalations approve esc-xxxxxxxx        # prints a one-shot grant
 gate audit verify
 gate agent "summarise the notes in ~/work"
+
+# classifier lane (optional; --no-classifier leaves it unwired)
+python -m safety_gate.interpreter.service --preload
 ```
 
 ## The two layers

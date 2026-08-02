@@ -12,9 +12,14 @@ Order of operations is load-bearing:
   2. parse the proposal                   — malformed input is a denial
   3. normalize it                         — one canonical form for everything after
   4. ask the PDP                          — deterministic, fail-closed
-  5. (classifier flags may be attached)   — soft signal only, cannot allow
+  5. attach the lanes' flags              — soft signal only, cannot allow
   6. write the decision to the audit log  — *before* anything runs
   7. execute, then log what happened
+
+The classifier lanes arrive as finished `Signal` objects (step 5), computed by
+the Watcher. This module contains no HTTP, no timeouts and no model loading:
+an authorization function whose critical path includes a call to a model
+service is one that stops permitting legitimate work when that service is slow.
 
 Step 6 before step 7 matters: if the process dies mid-execution, the record of
 what was authorized still exists. A log written after the fact is a log that
@@ -29,15 +34,16 @@ was reaching for (§4).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Mapping
 
 from . import audit as audit_mod
 from . import tools as tool_registry
 from .audit import AuditLog
 from .decision import Decision, DenyReason, Effect, deny
 from .escalation import EscalationStore, Ticket
+from .interpreter.jailbreak import Signal, not_consulted
 from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
@@ -56,11 +62,30 @@ ESCALATABLE = frozenset(
     }
 )
 
-# A hook the Interpreter (classifier lane) plugs into next. It receives the
-# normalized proposal and returns advisory flags. Its return value is unioned
-# into the Decision's flags and is never consulted when deciding the effect —
-# see `_apply_flags`.
-FlagFn = Callable[[ToolProposal], tuple[str, ...]]
+# The classifier lanes this PEP expects to hear about. A lane named here and
+# not supplied in a dispatch call is recorded as NOT_CONSULTED rather than
+# omitted — see `_resolve_signals`.
+LANES = ("jailbreak",)
+
+
+def _with_signal_flags(decision: Decision, signals: dict[str, Signal]) -> Decision:
+    """Union the lanes' flags onto the decision.
+
+    `replace(..., flags=...)` and nothing else. There is deliberately no branch
+    in this function that reads a score, compares it to a threshold, or touches
+    `effect` — the only way a signal can influence an outcome is by being read
+    downstream as a flag, and `effect` is already fixed by the time this runs.
+    """
+    flags = tuple(decision.flags)
+    for signal in signals.values():
+        for flag in signal.flags:
+            if flag not in flags:
+                flags += (flag,)
+    return replace(decision, flags=flags)
+
+
+def _signals_as_dict(signals: dict[str, Signal] | None) -> dict[str, Any]:
+    return {lane: signal.as_dict() for lane, signal in (signals or {}).items()}
 
 
 class AuditWriteFailure(Exception):
@@ -111,7 +136,6 @@ class PolicyEnforcementPoint:
         audit_log: AuditLog,
         spend_ledger: SpendLedger,
         escalations: EscalationStore,
-        flag_fn: FlagFn | None = None,
     ):
         self.policy = policy
         # Public key only. This process cannot mint a grant for itself even if
@@ -120,7 +144,6 @@ class PolicyEnforcementPoint:
         self._audit = audit_log
         self._spend = spend_ledger
         self._escalations = escalations
-        self._flag_fn = flag_fn
 
     @classmethod
     def from_paths(
@@ -128,7 +151,6 @@ class PolicyEnforcementPoint:
         policy_path: str | Path,
         key_dir: str | Path,
         state_dir: str | Path,
-        flag_fn: FlagFn | None = None,
     ) -> "PolicyEnforcementPoint":
         state = Path(state_dir)
         return cls(
@@ -137,14 +159,32 @@ class PolicyEnforcementPoint:
             audit_log=AuditLog(state / "audit.log"),
             spend_ledger=SpendLedger(state / "spent-grants"),
             escalations=EscalationStore(state / "escalations"),
-            flag_fn=flag_fn,
         )
 
     # ---------------------------------------------------------------- dispatch
 
-    def dispatch(self, raw_proposal: Any, token: str) -> GateResponse:
+    def dispatch(
+        self,
+        raw_proposal: Any,
+        token: str,
+        signals: Mapping[str, Signal] | None = None,
+    ) -> GateResponse:
+        """Decide and, if permitted, act.
+
+        `signals` are *already-resolved* observations — finished Signal objects,
+        one per lane. The PEP does not know how they were obtained: no HTTP, no
+        timeouts, no model loading, no knowledge that a classifier service
+        exists. That belongs to the Watcher, which calls the classifier client,
+        turns a failure into `classifier_unavailable`, and hands the result
+        here. An authorization function that could block on a network call to a
+        model service would be an authorization function with a model service
+        in its critical path.
+
+        Omitting a lane does not mean "clean". Missing lanes are resolved to
+        NOT_CONSULTED and recorded as such.
+        """
         try:
-            return self._dispatch(raw_proposal, token)
+            return self._dispatch(raw_proposal, token, signals)
         except AuditWriteFailure as exc:
             # An action that cannot be recorded does not happen. This is the
             # same principle the log exists to serve: if the trail is optional
@@ -169,7 +209,14 @@ class PolicyEnforcementPoint:
                 f"audit log write failed ({type(exc).__name__}: {exc})"
             ) from exc
 
-    def _dispatch(self, raw_proposal: Any, token: str) -> GateResponse:
+    def _dispatch(
+        self, raw_proposal: Any, token: str, signals: Mapping[str, Signal] | None
+    ) -> GateResponse:
+        # 0. Resolve the lanes up front, so that every exit below — including
+        #    the early ones — records the same complete picture of what was and
+        #    was not consulted.
+        resolved = self._resolve_signals(signals)
+
         # 1. Who is asking, and what were they granted?
         try:
             grant = verify_token(token, self.public_key)
@@ -179,6 +226,7 @@ class PolicyEnforcementPoint:
                 session_id="<unverified>",
                 proposal=None,
                 raw=raw_proposal,
+                signals=resolved,
             )
 
         # 2. Does the proposal even parse? Model output is untrusted input.
@@ -190,6 +238,7 @@ class PolicyEnforcementPoint:
                 session_id=grant.session_id,
                 proposal=None,
                 raw=raw_proposal,
+                signals=resolved,
             )
 
         # 3. One canonical form, used by the check, the digest and the action.
@@ -201,17 +250,25 @@ class PolicyEnforcementPoint:
                 session_id=grant.session_id,
                 proposal=proposal,
                 raw=raw_proposal,
+                signals=resolved,
             )
 
-        # 4. The deterministic check.
+        # 4. The deterministic check. Note it never sees `resolved` — the PDP
+        #    is a pure function of policy, grant and proposal, and adding a
+        #    classifier score to its inputs is exactly the change that would
+        #    turn a soft signal into a second gate.
         decision = evaluate(self.policy, grant, proposal)
 
-        # 5. Soft signals. Structurally incapable of upgrading a denial.
-        decision = self._apply_flags(decision, proposal)
+        # 5. Attach the signals' flags. This can only ever change `flags`.
+        decision = _with_signal_flags(decision, resolved)
 
         if decision.effect is not Effect.ALLOW:
             return self._refuse(
-                decision, session_id=grant.session_id, proposal=proposal, raw=raw_proposal
+                decision,
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=raw_proposal,
+                signals=resolved,
             )
 
         # 6. A one-shot grant is claimed here, immediately before the action and
@@ -226,27 +283,36 @@ class PolicyEnforcementPoint:
                 session_id=grant.session_id,
                 proposal=proposal,
                 raw=raw_proposal,
+                signals=resolved,
             )
 
-        return self._permit(decision, grant, proposal)
+        return self._permit(decision, grant, proposal, resolved)
 
     # ------------------------------------------------------------- internals
 
-    def _apply_flags(self, decision: Decision, proposal: ToolProposal) -> Decision:
-        """Attach advisory flags. Note what this cannot do: it only ever
-        replaces `flags`, never `effect`. There is no code path from a
-        classifier score to an ALLOW."""
-        if self._flag_fn is None:
-            return decision
-        try:
-            flags = tuple(self._flag_fn(proposal))
-        except Exception:  # noqa: BLE001 - a broken classifier must not be fatal
-            flags = ("classifier_error",)
-        if not flags:
-            return decision
-        from dataclasses import replace
+    @staticmethod
+    def _resolve_signals(
+        signals: Mapping[str, Signal] | None,
+    ) -> dict[str, Signal]:
+        """Fill in every expected lane, so absence is never silent.
 
-        return replace(decision, flags=tuple(decision.flags) + flags)
+        A caller that forgets a lane, or misspells one, gets NOT_CONSULTED in
+        the record for the real lane and a visible stray key for the typo —
+        rather than a log that looks exactly like a clean run.
+        """
+        supplied = dict(signals or {})
+        resolved: dict[str, Signal] = {}
+        for lane in LANES:
+            candidate = supplied.pop(lane, None)
+            resolved[lane] = (
+                candidate if isinstance(candidate, Signal) else not_consulted(lane)
+            )
+        # Anything left over was not a lane this PEP knows about. Kept, not
+        # dropped: a silently ignored key is how a typo becomes a blind spot.
+        for lane, candidate in supplied.items():
+            if isinstance(candidate, Signal):
+                resolved[lane] = candidate
+        return resolved
 
     def _refuse(
         self,
@@ -254,6 +320,7 @@ class PolicyEnforcementPoint:
         session_id: str,
         proposal: ToolProposal | None,
         raw: Any,
+        signals: dict[str, Signal] | None = None,
     ) -> GateResponse:
         # The decision lands before anything else happens — including opening a
         # ticket, which is a file appearing on disk. The decision record and
@@ -266,6 +333,7 @@ class PolicyEnforcementPoint:
                 "decision": decision.as_dict(),
                 "proposal": proposal.as_dict() if proposal else {"raw": repr(raw)[:512]},
                 "digest": proposal.digest() if proposal else None,
+                "signals": _signals_as_dict(signals),
                 # Denials are the interesting rows in the log; mark them so the
                 # P1 dashboard does not have to infer severity from the reason.
                 "loud": True,
@@ -295,7 +363,11 @@ class PolicyEnforcementPoint:
         )
 
     def _permit(
-        self, decision: Decision, grant: Grant, proposal: ToolProposal
+        self,
+        decision: Decision,
+        grant: Grant,
+        proposal: ToolProposal,
+        signals: dict[str, Signal] | None = None,
     ) -> GateResponse:
         # This write is the gate on execution, not a note taken alongside it.
         # If it raises, AuditWriteFailure propagates out of dispatch and the
@@ -309,9 +381,12 @@ class PolicyEnforcementPoint:
                 "decision": decision.as_dict(),
                 "proposal": proposal.as_dict(),
                 "digest": proposal.digest(),
+                "signals": _signals_as_dict(signals),
                 # "Authorized but flagged" is the graduated-response middle
                 # rung: it runs, and it is marked for a human to look at.
-                "loud": decision.flagged,
+                # `risk_flagged`, not `flagged`: an unwired or unavailable lane
+                # is recorded above but does not mark every action for review.
+                "loud": decision.risk_flagged,
             },
         )
 
@@ -361,7 +436,7 @@ class PolicyEnforcementPoint:
                 # The tool's summary, not its output. See tools.ToolResult.
                 "summary": result.summary,
                 "error": result.error[:512] if result.error else "",
-                "loud": decision.flagged,
+                "loud": decision.risk_flagged,
             }
         )
         error = result.error

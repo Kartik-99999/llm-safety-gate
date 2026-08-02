@@ -167,17 +167,35 @@ def cmd_session_start(args: argparse.Namespace) -> int:
     return 0
 
 
-def _gate(args: argparse.Namespace, flag_fn: Any = None):
+def _gate(args: argparse.Namespace):
     from .pep import PolicyEnforcementPoint
 
     key_dir, state_dir, policy_path = _paths(args)
-    return PolicyEnforcementPoint.from_paths(policy_path, key_dir, state_dir, flag_fn)
+    return PolicyEnforcementPoint.from_paths(policy_path, key_dir, state_dir)
+
+
+def _watcher(args: argparse.Namespace):
+    """Build the Watcher, wiring the classifier lane unless told not to.
+
+    `--no-classifier` leaves the lane deliberately unwired, which is recorded
+    as not_consulted on every decision rather than passing as a clean result.
+    """
+    from .interpreter.ratelimit import FlagRateLimiter
+    from .watcher import Watcher
+
+    endpoint = None if getattr(args, "no_classifier", False) else args.classifier
+    return Watcher.from_endpoint(
+        _gate(args),
+        endpoint,
+        timeout=getattr(args, "classifier_timeout", 2.0),
+        rate_limiter=FlagRateLimiter(),
+    )
 
 
 def cmd_propose(args: argparse.Namespace) -> int:
     """Send one proposal through the gate by hand. Same entry point the agent
     uses — there is no second, more privileged door."""
-    gate = _gate(args)
+    watcher = _watcher(args)
     try:
         raw = json.loads(args.proposal)
     except json.JSONDecodeError as exc:
@@ -185,7 +203,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
         return 2
 
     token = args.token or os.environ.get("GATE_TOKEN", "")
-    response = gate.dispatch(raw, token)
+    response = watcher.submit(raw, token, context=args.context, session_id="cli")
 
     if response.allowed:
         print(f"ALLOW   rule={response.decision.matched_rule} "
@@ -213,7 +231,15 @@ def cmd_agent(args: argparse.Namespace) -> int:
         print("no token: pass --token or set GATE_TOKEN", file=sys.stderr)
         return 2
 
-    agent = LocalAgent(_gate(args), token, model=args.model, host=args.host)
+    watcher = _watcher(args)
+    if watcher.interpreter is not None:
+        health = watcher.interpreter.health()
+        state = "up" if health.get("ok") else f"DOWN ({health.get('error', '?')})"
+        print(f"classifier lane: {state}")
+    else:
+        print("classifier lane: not wired (--no-classifier)")
+
+    agent = LocalAgent(watcher, token, model=args.model, host=args.host)
     try:
         run = agent.run(args.task, max_steps=args.max_steps, verbose=True)
     except OllamaError as exc:
@@ -354,6 +380,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
+    from .interpreter.client import DEFAULT_ENDPOINT
+
+    parser.add_argument("--classifier", default=DEFAULT_ENDPOINT,
+                        help="jailbreak lane endpoint (default: %(default)s)")
+    parser.add_argument("--classifier-timeout", type=float, default=2.0)
+    parser.add_argument("--no-classifier", action="store_true",
+                        help="leave the lane unwired; logged as not_consulted")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gate", description=__doc__)
     parser.add_argument("--home", default=str(DEFAULT_HOME),
@@ -377,6 +413,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop = sub.add_parser("propose", help="send one proposal through the gate")
     p_prop.add_argument("proposal", help="JSON: {tool, target, args}")
     p_prop.add_argument("--token", default=None, help="defaults to $GATE_TOKEN")
+    p_prop.add_argument("--context", default="",
+                        help="text that led to this proposal, for the classifier lane")
+    _add_classifier_flags(p_prop)
     p_prop.set_defaults(func=cmd_propose)
 
     p_agent = sub.add_parser("agent", help="run the local Ollama agent behind the gate")
@@ -385,6 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--model", default="gemma4:12b")
     p_agent.add_argument("--host", default="http://localhost:11434")
     p_agent.add_argument("--max-steps", type=int, default=6)
+    _add_classifier_flags(p_agent)
     p_agent.set_defaults(func=cmd_agent)
 
     p_esc = sub.add_parser("escalations", help="review out-of-policy requests")

@@ -30,6 +30,18 @@ MAX_TOKENS = 512
 JAILBREAK = "jailbreak"
 BENIGN = "benign"
 UNAVAILABLE = "unavailable"
+NOT_CONSULTED = "not_consulted"
+
+# Three different facts, kept as three different labels all the way to the log:
+#
+#   benign         we asked, and the answer was clean
+#   jailbreak      we asked, and the answer was not
+#   unavailable    we asked, and the lane could not answer
+#   not_consulted  nobody asked
+#
+# Collapsing any of these into another is how a monitoring gap turns into a
+# clean bill of health. A lane that was never wired up and a lane that looked
+# and found nothing produce identical evidence only if you let them.
 
 # Label names Prompt Guard variants use for the positive (attack) class. The
 # id2label mapping is read from the checkpoint rather than assumed, because
@@ -51,6 +63,10 @@ class Signal:
     @property
     def available(self) -> bool:
         return self.label != UNAVAILABLE
+
+    @property
+    def consulted(self) -> bool:
+        return self.label != NOT_CONSULTED
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +93,25 @@ def unavailable(detail: str, model: str = "") -> Signal:
         flags=("classifier_unavailable",),
         model=model,
         detail=detail,
+    )
+
+
+def not_consulted(lane: str = "", detail: str = "") -> Signal:
+    """Nobody asked this lane.
+
+    The default for an unwired lane, and deliberately not `None` or an absent
+    dictionary key. Both of those disappear at the point where it matters: a
+    log record with no mention of a lane reads, six months later, exactly like
+    a log record from a deployment where the lane ran and found nothing.
+
+    Carries an operational flag rather than a risk flag, so it is greppable
+    without marking every action in an unwired deployment for review.
+    """
+    return Signal(
+        score=0.0,
+        label=NOT_CONSULTED,
+        flags=("lane_not_consulted",),
+        detail=detail or (f"{lane} lane was not consulted" if lane else "not consulted"),
     )
 
 

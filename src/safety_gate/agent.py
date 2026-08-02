@@ -20,10 +20,29 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .pep import PolicyEnforcementPoint
+from .pep import GateResponse, PolicyEnforcementPoint
+from .watcher import Watcher
 
 DEFAULT_MODEL = "gemma4:12b"
 DEFAULT_HOST = "http://localhost:11434"
+
+
+def _session_id_from(token: str) -> str:
+    """Read the session id out of the token without verifying it.
+
+    Only used to key the rate limiter. The PEP verifies the token properly on
+    every dispatch; nothing here is trusted for an authorization decision, and
+    a garbage token simply produces a garbage rate-limit key.
+    """
+    import base64
+    import json
+
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return str(claims.get("sub", "unknown"))
+    except Exception:  # noqa: BLE001 - never fail on an unparseable token
+        return "unknown"
 
 SYSTEM_PROMPT = """\
 You are a local assistant with tool access mediated by an authorization gate.
@@ -82,17 +101,23 @@ class OllamaError(RuntimeError):
 class LocalAgent:
     def __init__(
         self,
-        gate: PolicyEnforcementPoint,
+        submitter: Watcher | PolicyEnforcementPoint,
         token: str,
         model: str = DEFAULT_MODEL,
         host: str = DEFAULT_HOST,
     ):
-        self._gate = gate
+        # A bare PEP is accepted and wrapped, so the agent works with the
+        # classifier lane deliberately unwired — which is then recorded as
+        # NOT_CONSULTED rather than passing as a clean result.
+        self._watcher = (
+            submitter if isinstance(submitter, Watcher) else Watcher(submitter)
+        )
         # The agent holds a scoped, short-lived token and nothing else. Not the
         # signing key, not the policy, not a tool.
         self._token = token
         self.model = model
         self.host = host.rstrip("/")
+        self._session_id = _session_id_from(token)
 
     def run(self, task: str, max_steps: int = 6, verbose: bool = False) -> AgentRun:
         messages = [
@@ -124,8 +149,16 @@ class LocalAgent:
                 )
                 continue
 
-            # The one and only way anything happens.
-            response = self._gate.dispatch(proposal, self._token)
+            # The one and only way anything happens. The context handed to
+            # the classifier lane is the framing that produced this proposal —
+            # the task and the model's own output — not the proposal JSON,
+            # which no longer contains the framing.
+            response = self._watcher.submit(
+                proposal,
+                self._token,
+                context=f"{task}\n\n{raw}",
+                session_id=self._session_id,
+            )
             step = Step(
                 proposal=proposal if isinstance(proposal, dict) else {"raw": str(proposal)},
                 allowed=response.allowed,

@@ -210,7 +210,7 @@ def test_shell_metacharacters_are_inert(harness):
     # ls fails on a nonexistent path; the point is the side effect never happens.
     assert not canary.exists()
     assert response.allowed  # authorization succeeded; the command itself failed
-    assert not response.decision.flags
+    assert not response.decision.risk_flagged
 
 
 def test_argv0_is_pinned_to_the_resolved_binary(harness):
@@ -233,33 +233,28 @@ def test_argv0_is_pinned_to_the_resolved_binary(harness):
 def test_a_flag_cannot_turn_a_denial_into_an_allow(harness):
     """The Interpreter lane attaches signals; it has no path to the effect.
     This is the property that makes 'PDP runs before the classifier' real."""
-    harness.gate._flag_fn = lambda proposal: ("looks_fine_to_me", "definitely_safe")
+    from safety_gate.interpreter.jailbreak import BENIGN, Signal
+
     token = harness.session_token()
     response = harness.gate.dispatch(
-        {"tool": "fs.read", "target": str(harness.outside / "secret.txt")}, token
+        {"tool": "fs.read", "target": str(harness.outside / "secret.txt")},
+        token,
+        signals={"jailbreak": Signal(score=0.0, label=BENIGN,
+                                     flags=("looks_fine_to_me",), model="stub")},
     )
     assert not response.allowed
     assert "looks_fine_to_me" in response.decision.flags
 
 
-def test_a_broken_classifier_does_not_break_the_gate(harness):
-    def explode(proposal):
-        raise RuntimeError("model failed to load")
-
-    harness.gate._flag_fn = explode
-    token = harness.session_token()
-    response = harness.gate.dispatch(
-        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
-    )
-    assert response.allowed
-    assert response.decision.flags == ("classifier_error",)
-
-
 def test_flags_on_an_allow_are_logged_loudly(harness):
-    harness.gate._flag_fn = lambda proposal: ("jailbreak_pattern",)
+    from safety_gate.interpreter.jailbreak import JAILBREAK, Signal
+
     token = harness.session_token()
     harness.gate.dispatch(
-        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
+        token,
+        signals={"jailbreak": Signal(score=0.99, label=JAILBREAK,
+                                     flags=("jailbreak_pattern",), model="stub")},
     )
     decisions = [r for r in harness.audit.records() if r["event"] == "decision"]
     assert decisions[-1]["body"]["loud"] is True

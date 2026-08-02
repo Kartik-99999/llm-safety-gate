@@ -39,6 +39,18 @@ class DenyReason(str, Enum):
     INTERNAL_ERROR = "internal_error"          # fail-closed catch-all
 
 
+# Flags that mean "a human should look at this". Everything else a lane can
+# emit is operational — it describes the state of the monitoring, not the state
+# of the request.
+#
+# The distinction exists because `loud` has to stay scarce to stay useful. If a
+# classifier outage marked every action in the deployment for review, the mark
+# would within a day mean nothing, and the flagged-but-allowed rung of the
+# graduated response would be gone. Operational flags are still recorded on
+# every record and are still greppable; they just do not raise the alarm.
+RISK_FLAGS = frozenset({"jailbreak_pattern", "rate_limit_exceeded"})
+
+
 @dataclass(frozen=True)
 class Decision:
     """Why an action may or may not proceed.
@@ -70,6 +82,11 @@ class Decision:
     @property
     def flagged(self) -> bool:
         return bool(self.flags)
+
+    @property
+    def risk_flagged(self) -> bool:
+        """Worth a human's attention, as opposed to merely worth recording."""
+        return any(flag in RISK_FLAGS for flag in self.flags)
 
     def as_dict(self) -> dict[str, Any]:
         return {

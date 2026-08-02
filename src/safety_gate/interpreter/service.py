@@ -127,6 +127,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.preload:
         print(f"loading {args.model} ...")
         classifier.load()
+        # Loading the weights is not the same as being ready: the first
+        # forward pass is measurably slower than every one after it. Paying it
+        # here means the first real request does not, which is the difference
+        # between a healthy lane and one that reports `classifier_unavailable`
+        # on the first thing it is ever asked.
+        classifier.classify("warmup")
+        print("warm")
 
     server = build_server(args.host, args.port, classifier=classifier)
     print(f"interpreter listening on http://{args.host}:{args.port}  "

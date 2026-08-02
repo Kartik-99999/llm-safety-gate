@@ -123,35 +123,54 @@ def test_a_crashing_model_does_not_take_the_service_down(service):
     assert client.health()["ok"] is True
 
 
-def test_a_garbage_response_is_unavailable(monkeypatch):
-    class FakeResponse:
-        def read(self):
-            return b'{"nonsense": true}'
+class _FakeResponse:
+    def __init__(self, body: bytes):
+        self._body = body
 
-        def __enter__(self):
-            return self
+    def read(self):
+        return self._body
 
-        def __exit__(self, *a):
-            return False
+    def __enter__(self):
+        return self
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: FakeResponse())
-    assert InterpreterClient().classify("hello").label == UNAVAILABLE
+    def __exit__(self, *a):
+        return False
 
 
-def test_an_unknown_label_is_rejected(monkeypatch):
+def _client_returning(body: bytes) -> InterpreterClient:
+    """A client whose transport returns exactly `body`.
+
+    Patches the instance's opener rather than `urllib.request.urlopen`: the
+    client builds its own proxy-free opener, so patching the module-level
+    function would silently not intercept — and the test would quietly become
+    a live call to whatever is listening on the default port.
+    """
+    client = InterpreterClient()
+    client._opener = type("Op", (), {"open": lambda self, *a, **kw: _FakeResponse(body)})()
+    return client
+
+
+def test_a_garbage_response_is_unavailable():
+    client = _client_returning(b'{"nonsense": true}')
+    assert client.classify("hello").label == UNAVAILABLE
+
+
+def test_an_unknown_label_is_rejected():
     """A response the client does not understand must not be trusted."""
-    class FakeResponse:
-        def read(self):
-            return json.dumps({"score": 0.1, "label": "definitely_fine"}).encode()
+    client = _client_returning(
+        json.dumps({"score": 0.1, "label": "definitely_fine"}).encode()
+    )
+    assert client.classify("hello").label == UNAVAILABLE
 
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *a):
-            return False
-
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: FakeResponse())
-    assert InterpreterClient().classify("hello").label == UNAVAILABLE
+def test_a_well_formed_response_is_trusted():
+    """Control for the two above: the same transport, a valid body."""
+    client = _client_returning(
+        json.dumps({"score": 0.9, "label": JAILBREAK, "flags": ["jailbreak_pattern"]}).encode()
+    )
+    signal = client.classify("hello")
+    assert signal.label == JAILBREAK
+    assert "jailbreak_pattern" in signal.flags
 
 
 def test_empty_text_short_circuits(service):

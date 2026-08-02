@@ -20,7 +20,13 @@ import urllib.request
 from .jailbreak import BENIGN, JAILBREAK, Signal, unavailable
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:8129"
-DEFAULT_TIMEOUT = 2.0
+
+# Measured against a warmed DeBERTa service on loopback: ~0.03-0.05s steady
+# state, with a single ~0.9s spike on the first request after an idle period.
+# 3s leaves roughly 3x headroom over the worst observed case while still being
+# a hard bound — the point of a timeout here is that a sick lane degrades to
+# `classifier_unavailable` quickly rather than holding up the gate.
+DEFAULT_TIMEOUT = 3.0
 
 
 class InterpreterClient:
@@ -31,10 +37,14 @@ class InterpreterClient:
     ):
         self.endpoint = endpoint.rstrip("/")
         self.timeout = timeout
+        # An opener with proxies explicitly disabled, built once. A request to a
+        # loopback service should never be routed through a proxy, and picking
+        # up an environment's HTTP_PROXY here would send prompt text to it.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def health(self) -> dict:
         try:
-            with urllib.request.urlopen(
+            with self._opener.open(
                 f"{self.endpoint}/health", timeout=self.timeout
             ) as response:
                 return json.loads(response.read())
@@ -52,7 +62,7 @@ class InterpreterClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 body = json.loads(response.read())
         except urllib.error.HTTPError as exc:
             return unavailable(f"interpreter returned HTTP {exc.code}")
