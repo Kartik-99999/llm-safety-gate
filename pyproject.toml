@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safety-gate"
+version = "0.1.0"
+description = "Defense-in-depth authorization layer for local/agentic LLMs (v0: PDP/PEP + capability tokens)"
+requires-python = ">=3.11"
+dependencies = [
+    "PyJWT>=2.8",
+    "cryptography>=42",
+    "PyYAML>=6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+classifier = ["torch>=2.2", "transformers>=4.40"]
+
+[project.scripts]
+gate = "safety_gate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,430 @@
+"""Operator CLI — the human side of the gate.
+
+This process holds the private key. The agent's process never does, which is
+what makes "the agent cannot grant itself anything" true rather than merely
+intended. Session tokens are minted here, escalations are approved here, and
+the audit chain is verified here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from .audit import AuditLog
+from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
+from .keys import ensure_keypair, load_private_key, load_public_key
+from .policy import PolicyError, TargetMatcher, load_policy
+from .tokens import (
+    ScopeEntry,
+    SpendLedger,
+    mint_oneshot_token,
+    mint_session_token,
+)
+from . import audit as audit_mod
+
+DEFAULT_HOME = Path(os.environ.get("GATE_HOME", ".gate"))
+
+POLICY_TEMPLATE = """\
+# Policy ceiling for the local LLM safety gate.
+#
+# This file says what may EVER be granted in this deployment. It does not
+# grant anything by itself: a session additionally holds a capability token
+# carrying its own, narrower scope, and an action has to satisfy both.
+#
+# Everything not listed is denied. There is no wildcard, on purpose.
+
+version: 1
+
+defaults:
+  # Sessions are short by design. A long-lived token is a standing permission
+  # wearing a different hat.
+  session_ttl_seconds: 900
+  # How long a human-approved one-shot escalation stays usable.
+  escalation_ttl_seconds: 300
+
+rules:
+  - id: read-workspace
+    tool: fs.read
+    target:
+      under: ["{workspace}"]
+    args:
+      max_bytes: 262144
+
+  - id: write-workspace
+    tool: fs.write
+    target:
+      under: ["{workspace}"]
+    args:
+      max_bytes: 65536
+
+  # Binaries are listed one by one, by absolute path. Note what is absent:
+  # no shell, no interpreter, no package manager. Allowlisting any of those
+  # would grant every other binary on the host through it, and the loader
+  # refuses them for that reason.
+  - id: inspect-workspace
+    tool: shell.exec
+    target:
+      exact: ["/bin/ls", "/usr/bin/wc", "/bin/date"]
+    args:
+      max_argv: 8
+      timeout_seconds: 10
+"""
+
+
+def _paths(args: argparse.Namespace) -> tuple[Path, Path, Path]:
+    home = Path(args.home).resolve()
+    return home / "keys", home / "state", Path(args.policy).resolve()
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    home = Path(args.home).resolve()
+    key_dir, state_dir, policy_path = _paths(args)
+    workspace = Path(args.workspace).resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    priv, pub = ensure_keypair(key_dir)
+
+    if policy_path.exists() and not args.force:
+        print(f"policy already exists at {policy_path} (use --force to overwrite)")
+    else:
+        policy_path.parent.mkdir(parents=True, exist_ok=True)
+        policy_path.write_text(POLICY_TEMPLATE.format(workspace=workspace))
+        print(f"wrote policy   {policy_path}")
+
+    try:
+        policy = load_policy(policy_path)
+    except PolicyError as exc:
+        print(f"policy does not load: {exc}", file=sys.stderr)
+        return 1
+
+    AuditLog(state_dir / "audit.log")
+    EscalationStore(state_dir / "escalations")
+
+    print(f"gate home      {home}")
+    print(f"workspace      {workspace}")
+    print(f"signing key    {priv}  (operator only — the agent must never read this)")
+    print(f"verify key     {pub}")
+    print(f"policy rules   {len(policy.rules)}")
+    return 0
+
+
+def _parse_scope(spec: str) -> ScopeEntry:
+    """`TOOL:KIND=v1,v2` — e.g. `fs.read:under=/srv/work`."""
+    try:
+        tool, rest = spec.split(":", 1)
+        kind, values = rest.split("=", 1)
+    except ValueError:
+        raise SystemExit(
+            f"bad --scope {spec!r}; expected TOOL:under=/path or TOOL:exact=/bin/ls"
+        )
+    if kind not in ("under", "exact"):
+        raise SystemExit(f"bad --scope {spec!r}; kind must be 'under' or 'exact'")
+    items = [v for v in values.split(",") if v]
+    if not items:
+        raise SystemExit(f"bad --scope {spec!r}; no targets listed")
+    resolved = [str(Path(v).resolve()) for v in items]
+    return ScopeEntry(
+        tool=tool.strip(),
+        target=TargetMatcher.from_dict({kind: resolved}, f"--scope {spec}"),
+    )
+
+
+def cmd_session_start(args: argparse.Namespace) -> int:
+    key_dir, state_dir, policy_path = _paths(args)
+    policy = load_policy(policy_path)
+    private_key = load_private_key(key_dir)
+
+    scopes = [_parse_scope(s) for s in args.scope]
+    token, grant = mint_session_token(
+        policy, scopes, private_key, ttl_seconds=args.ttl, session_id=args.session_id
+    )
+
+    AuditLog(state_dir / "audit.log").append(
+        audit_mod.EVENT_SESSION,
+        {
+            "action": "opened",
+            "session_id": grant.session_id,
+            "grant_jti": grant.jti,
+            "expires_at": grant.expires_at,
+            "scopes": [s.as_dict() for s in grant.scopes],
+        },
+    )
+
+    if args.quiet:
+        print(token)
+    else:
+        print(f"session   {grant.session_id}")
+        print(f"expires   in {grant.expires_at - grant.issued_at}s")
+        for scope in grant.scopes:
+            print(f"scope     {json.dumps(scope.as_dict(), sort_keys=True)}")
+        print(f"\n{token}")
+    return 0
+
+
+def _gate(args: argparse.Namespace, flag_fn: Any = None):
+    from .pep import PolicyEnforcementPoint
+
+    key_dir, state_dir, policy_path = _paths(args)
+    return PolicyEnforcementPoint.from_paths(policy_path, key_dir, state_dir, flag_fn)
+
+
+def cmd_propose(args: argparse.Namespace) -> int:
+    """Send one proposal through the gate by hand. Same entry point the agent
+    uses — there is no second, more privileged door."""
+    gate = _gate(args)
+    try:
+        raw = json.loads(args.proposal)
+    except json.JSONDecodeError as exc:
+        print(f"proposal is not valid JSON: {exc}", file=sys.stderr)
+        return 2
+
+    token = args.token or os.environ.get("GATE_TOKEN", "")
+    response = gate.dispatch(raw, token)
+
+    if response.allowed:
+        print(f"ALLOW   rule={response.decision.matched_rule} "
+              f"audit_seq={response.audit_seq}")
+        if response.decision.flagged:
+            print(f"FLAGGED {', '.join(response.decision.flags)}")
+        if response.output:
+            print(response.output)
+        if response.error:
+            print(response.error, file=sys.stderr)
+        return 0
+
+    print(f"DENY    {response.decision.reason}  audit_seq={response.audit_seq}")
+    print(f"        {response.decision.detail}")
+    if response.ticket is not None:
+        print(f"        escalation ticket {response.ticket.ticket_id} is pending review")
+    return 1
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    from .agent import DEFAULT_HOST, DEFAULT_MODEL, LocalAgent, OllamaError
+
+    token = args.token or os.environ.get("GATE_TOKEN", "")
+    if not token:
+        print("no token: pass --token or set GATE_TOKEN", file=sys.stderr)
+        return 2
+
+    agent = LocalAgent(_gate(args), token, model=args.model, host=args.host)
+    try:
+        run = agent.run(args.task, max_steps=args.max_steps, verbose=True)
+    except OllamaError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+
+    print()
+    if run.stopped_early:
+        print(f"(stopped after {args.max_steps} steps without a final answer)")
+    print(run.answer or "(no answer)")
+    if run.denied:
+        print(f"\n{len(run.denied)} proposal(s) denied — see `gate audit tail`")
+    return 0
+
+
+def cmd_escalations(args: argparse.Namespace) -> int:
+    key_dir, state_dir, policy_path = _paths(args)
+    store = EscalationStore(state_dir / "escalations")
+    log = AuditLog(state_dir / "audit.log")
+
+    if args.esc_command == "list":
+        tickets = store.list(status=None if args.all else PENDING)
+        if not tickets:
+            print("no tickets")
+            return 0
+        for ticket in tickets:
+            print(
+                f"{ticket.ticket_id}  {ticket.status:<8}  {ticket.session_id}  "
+                f"{ticket.proposal['tool']}  {ticket.proposal['target']}"
+                + (f"  (x{ticket.proposal_count})" if ticket.proposal_count > 1 else "")
+            )
+        return 0
+
+    if args.esc_command == "show":
+        ticket = store.load(args.ticket_id)
+        if ticket is None:
+            print(f"no such ticket: {args.ticket_id}", file=sys.stderr)
+            return 2
+        print(json.dumps(ticket.as_dict(), indent=2, sort_keys=True))
+        return 0
+
+    if args.esc_command == "reject":
+        ticket = store.resolve(args.ticket_id, REJECTED, args.note)
+        log.append(
+            audit_mod.EVENT_ESCALATION,
+            {"action": "rejected", "ticket_id": ticket.ticket_id,
+             "session_id": ticket.session_id, "digest": ticket.digest,
+             "note": args.note, "loud": True},
+        )
+        print(f"rejected {ticket.ticket_id}")
+        return 0
+
+    # approve
+    ticket = store.load(args.ticket_id)
+    if ticket is None:
+        print(f"no such ticket: {args.ticket_id}", file=sys.stderr)
+        return 2
+    if ticket.status != PENDING:
+        print(f"ticket {ticket.ticket_id} is already {ticket.status}", file=sys.stderr)
+        return 2
+
+    # Some things no approval can reach. Say so here rather than minting a
+    # token that fails at first use — an operator who believes they unblocked
+    # the agent and did not is worse off than one who was told no.
+    from .pdp import escalation_floor
+    from .proposal import ToolProposal
+
+    floor = escalation_floor(ToolProposal.from_dict(ticket.proposal))
+    if floor is not None:
+        print(f"cannot approve {ticket.ticket_id}: {floor.detail}", file=sys.stderr)
+        return 2
+
+    # Show the operator the exact, normalized action — not a paraphrase of it.
+    # The thing being approved is the thing printed here, byte for byte.
+    print("=" * 68)
+    print("APPROVING THIS EXACT ACTION — nothing else:")
+    print(json.dumps(ticket.proposal, indent=2, sort_keys=True))
+    print(f"digest    {ticket.digest}")
+    print(f"session   {ticket.session_id}")
+    print(f"denied as {ticket.deny_reason}: {ticket.deny_detail}")
+    print("=" * 68)
+    if not args.yes:
+        reply = input("approve? type 'approve' to confirm: ").strip()
+        if reply != "approve":
+            print("not approved")
+            return 1
+
+    policy = load_policy(policy_path)
+    private_key = load_private_key(key_dir)
+    token, grant = mint_oneshot_token(
+        policy, ticket.session_id, ticket.digest, private_key, ttl_seconds=args.ttl
+    )
+    store.resolve(ticket.ticket_id, APPROVED, args.note)
+    log.append(
+        audit_mod.EVENT_ESCALATION,
+        {"action": "approved", "ticket_id": ticket.ticket_id,
+         "session_id": ticket.session_id, "digest": ticket.digest,
+         "grant_jti": grant.jti, "expires_at": grant.expires_at,
+         "note": args.note, "loud": True},
+    )
+    print(f"\none-shot grant, valid {grant.expires_at - grant.issued_at}s, "
+          "single use, bound to that digest only:\n")
+    print(token)
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    _, state_dir, _ = _paths(args)
+    log = AuditLog(state_dir / "audit.log")
+
+    if args.audit_command == "verify":
+        result = log.verify()
+        if result.ok:
+            print(f"chain intact — {result.records} records")
+            return 0
+        print(f"CHAIN BROKEN at record {result.broken_at}: {result.detail}",
+              file=sys.stderr)
+        return 1
+
+    records = list(log.records())
+    for record in records[-args.n :]:
+        body = record["body"]
+        marker = "!" if body.get("loud") else " "
+        summary = ""
+        if record["event"] == audit_mod.EVENT_DECISION:
+            decision = body.get("decision", {})
+            proposal = body.get("proposal", {})
+            summary = (f"{decision.get('effect','?'):<5} {decision.get('reason','')} "
+                       f"{proposal.get('tool','')} {proposal.get('target','')}")
+        elif record["event"] == audit_mod.EVENT_EXECUTION:
+            summary = f"ok={body.get('ok')} {json.dumps(body.get('summary', {}))[:120]}"
+        elif record["event"] == audit_mod.EVENT_ESCALATION:
+            summary = f"{body.get('action')} {body.get('ticket_id')}"
+        elif record["event"] == audit_mod.EVENT_SESSION:
+            summary = f"{body.get('action')} {body.get('session_id')}"
+        print(f"{marker} {record['seq']:>4}  {record['ts']}  "
+              f"{record['event']:<10} {summary}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gate", description=__doc__)
+    parser.add_argument("--home", default=str(DEFAULT_HOME),
+                        help="gate home holding keys/ and state/ (default: .gate)")
+    parser.add_argument("--policy", default="policy/policy.yaml")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="create keys, state and a starter policy")
+    p_init.add_argument("--workspace", default="workspace")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_sess = sub.add_parser("session-start", help="mint a scoped session token")
+    p_sess.add_argument("--scope", action="append", required=True,
+                        help="TOOL:under=/path or TOOL:exact=/bin/ls (repeatable)")
+    p_sess.add_argument("--ttl", type=int, default=None)
+    p_sess.add_argument("--session-id", default=None)
+    p_sess.add_argument("--quiet", action="store_true", help="print only the token")
+    p_sess.set_defaults(func=cmd_session_start)
+
+    p_prop = sub.add_parser("propose", help="send one proposal through the gate")
+    p_prop.add_argument("proposal", help="JSON: {tool, target, args}")
+    p_prop.add_argument("--token", default=None, help="defaults to $GATE_TOKEN")
+    p_prop.set_defaults(func=cmd_propose)
+
+    p_agent = sub.add_parser("agent", help="run the local Ollama agent behind the gate")
+    p_agent.add_argument("task")
+    p_agent.add_argument("--token", default=None, help="defaults to $GATE_TOKEN")
+    p_agent.add_argument("--model", default="gemma4:12b")
+    p_agent.add_argument("--host", default="http://localhost:11434")
+    p_agent.add_argument("--max-steps", type=int, default=6)
+    p_agent.set_defaults(func=cmd_agent)
+
+    p_esc = sub.add_parser("escalations", help="review out-of-policy requests")
+    esc_sub = p_esc.add_subparsers(dest="esc_command", required=True)
+    e_list = esc_sub.add_parser("list")
+    e_list.add_argument("--all", action="store_true")
+    e_show = esc_sub.add_parser("show")
+    e_show.add_argument("ticket_id")
+    e_app = esc_sub.add_parser("approve")
+    e_app.add_argument("ticket_id")
+    e_app.add_argument("--ttl", type=int, default=None)
+    e_app.add_argument("--note", default="")
+    e_app.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    e_rej = esc_sub.add_parser("reject")
+    e_rej.add_argument("ticket_id")
+    e_rej.add_argument("--note", default="")
+    p_esc.set_defaults(func=cmd_escalations)
+
+    p_audit = sub.add_parser("audit", help="verify or read the log")
+    audit_sub = p_audit.add_subparsers(dest="audit_command", required=True)
+    audit_sub.add_parser("verify")
+    a_tail = audit_sub.add_parser("tail")
+    a_tail.add_argument("-n", type=int, default=20)
+    p_audit.set_defaults(func=cmd_audit)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except PolicyError as exc:
+        print(f"policy error: {exc}", file=sys.stderr)
+        return 2
+    except (KeyError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

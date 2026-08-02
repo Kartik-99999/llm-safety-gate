@@ -1,0 +1,91 @@
+"""The result of an authorization check.
+
+A Decision is what the PDP returns and what the PEP obeys. It is data, not
+behaviour: the PDP has no execution access and the PEP has no policy opinion.
+Keeping them separated by an inert value is what makes the boundary auditable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class Effect(str, Enum):
+    ALLOW = "allow"
+    DENY = "deny"
+
+
+class DenyReason(str, Enum):
+    """Machine-readable denial codes.
+
+    These are stable strings because the audit log is meant to be aggregated
+    later (P1 dashboard), and free-text reasons do not aggregate.
+    """
+
+    MALFORMED_PROPOSAL = "malformed_proposal"
+    UNKNOWN_TOOL = "unknown_tool"
+    NO_POLICY_RULE = "no_policy_rule"          # policy ceiling refused it
+    NOT_IN_SESSION_SCOPE = "not_in_session_scope"  # session was never granted it
+    ARG_CONSTRAINT = "arg_constraint"
+    NOT_ESCALATABLE = "not_escalatable"        # no human approval can reach it
+    AUDIT_WRITE_FAILED = "audit_write_failed"  # unrecordable, therefore not permitted
+    INVALID_GRANT = "invalid_grant"
+    GRANT_EXPIRED = "grant_expired"
+    GRANT_SPENT = "grant_spent"
+    DIGEST_MISMATCH = "digest_mismatch"
+    NORMALIZATION_FAILED = "normalization_failed"
+    INTERNAL_ERROR = "internal_error"          # fail-closed catch-all
+
+
+@dataclass(frozen=True)
+class Decision:
+    """Why an action may or may not proceed.
+
+    obligations: limits the PEP must apply while executing — a read byte cap, a
+    subprocess timeout. The PDP works these out because it is the component
+    that read the policy; the PEP applies them because it is the component that
+    touches the machine. Neither gets to hold both halves.
+
+    flags: soft signals from the Interpreter (classifier lanes). Empty in v0's
+    skeleton — the classifier is deliberately not wired yet. They exist on the
+    type from the start because a flag must never be able to turn a DENY into
+    an ALLOW; carrying them alongside the effect rather than folding them into
+    it makes that structurally impossible.
+    """
+
+    effect: Effect
+    reason: str
+    detail: str = ""
+    matched_rule: str | None = None
+    matched_scope: dict[str, Any] | None = None
+    obligations: dict[str, int] = field(default_factory=dict)
+    flags: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def allowed(self) -> bool:
+        return self.effect is Effect.ALLOW
+
+    @property
+    def flagged(self) -> bool:
+        return bool(self.flags)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "effect": self.effect.value,
+            "reason": self.reason,
+            "detail": self.detail,
+            "matched_rule": self.matched_rule,
+            "matched_scope": self.matched_scope,
+            "obligations": dict(self.obligations),
+            "flags": list(self.flags),
+        }
+
+
+def deny(reason: DenyReason, detail: str = "", **kw: Any) -> Decision:
+    return Decision(effect=Effect.DENY, reason=reason.value, detail=detail, **kw)
+
+
+def allow(detail: str = "", **kw: Any) -> Decision:
+    return Decision(effect=Effect.ALLOW, reason="authorized", detail=detail, **kw)
