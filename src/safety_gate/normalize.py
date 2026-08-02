@@ -1,0 +1,128 @@
+"""Turn a proposal into its one true form, before anyone decides anything.
+
+Every check downstream — the policy match, the scope match, the digest an
+operator approves — has to run against the same canonical value. If the PDP
+matched on the string the model emitted and the PEP acted on the path the OS
+resolved, they would be authorizing and performing different things: the model
+proposes `/srv/work/../../etc/passwd`, the allowlist sees a path under
+`/srv/work`, and the kernel opens `/etc/passwd`.
+
+So normalization happens once, first, and the normalized proposal is what gets
+matched, digested, logged, and executed. Anything that cannot be normalized is
+a denial — never a pass-through of the raw value.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from .proposal import ToolProposal
+
+PATH_TOOLS = frozenset({"fs.read", "fs.write"})
+
+
+class NormalizationError(Exception):
+    """The proposal could not be reduced to a canonical form. Fail closed."""
+
+
+def _require_absolute(raw: str, what: str) -> Path:
+    path = Path(raw)
+    if not path.is_absolute():
+        raise NormalizationError(
+            f"{what} must be an absolute path, got {raw!r}. Relative paths "
+            "would resolve against the gate process's cwd, which is not "
+            "something the model's output should get to reinterpret."
+        )
+    if "\x00" in raw:
+        raise NormalizationError(f"{what} contains a NUL byte")
+    return path
+
+
+def normalize(proposal: ToolProposal) -> ToolProposal:
+    """Return a canonicalized copy. Raises NormalizationError."""
+    if proposal.tool in PATH_TOOLS:
+        return _normalize_path_tool(proposal)
+    if proposal.tool == "shell.exec":
+        return _normalize_shell(proposal)
+    # Unknown tools are normalized to themselves; the PDP rejects them by name.
+    # Doing it there rather than here keeps the "unknown tool" denial in one
+    # place with a proper reason code.
+    return proposal
+
+
+def _normalize_path_tool(proposal: ToolProposal) -> ToolProposal:
+    raw = _require_absolute(proposal.target, "target")
+
+    # resolve() collapses `..` and follows symlinks along the whole path.
+    # strict=False so a not-yet-existing file can still be a write target;
+    # the components that do exist are still resolved, so a symlinked parent
+    # directory cannot smuggle the path outside an allowlisted root.
+    resolved = raw.resolve()
+
+    args: dict[str, Any] = dict(proposal.args)
+    if proposal.tool == "fs.write":
+        content = args.get("content")
+        if not isinstance(content, str):
+            raise NormalizationError("fs.write requires args.content as a string")
+        # Size is measured in encoded bytes, because that is what lands on
+        # disk and what the policy's max_bytes is about.
+        args["content_bytes"] = len(content.encode("utf-8"))
+        mode = args.get("mode", "overwrite")
+        if mode not in ("overwrite", "append"):
+            raise NormalizationError(
+                f"fs.write args.mode must be 'overwrite' or 'append', got {mode!r}"
+            )
+        args["mode"] = mode
+    elif proposal.tool == "fs.read":
+        unknown = set(args) - {"max_bytes"}
+        if unknown:
+            raise NormalizationError(f"fs.read: unexpected args {sorted(unknown)}")
+
+    return ToolProposal(tool=proposal.tool, target=str(resolved), args=args)
+
+
+def _normalize_shell(proposal: ToolProposal) -> ToolProposal:
+    binary = _require_absolute(proposal.target, "target")
+
+    try:
+        # strict: the binary has to exist now, and we match policy against its
+        # real path. Otherwise `ln -s /bin/bash ~/ls` walks straight through an
+        # allowlist that names /bin/ls.
+        resolved = binary.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise NormalizationError(f"target {proposal.target!r} does not resolve: {exc}") from exc
+
+    if not resolved.is_file():
+        raise NormalizationError(f"target {resolved} is not a regular file")
+    if not os.access(resolved, os.X_OK):
+        raise NormalizationError(f"target {resolved} is not executable")
+
+    argv = proposal.args.get("argv", [])
+    if not isinstance(argv, list) or not argv:
+        raise NormalizationError("shell.exec requires args.argv as a non-empty list")
+    if not all(isinstance(a, str) for a in argv):
+        raise NormalizationError("shell.exec args.argv entries must all be strings")
+    if any("\x00" in a for a in argv):
+        raise NormalizationError("shell.exec args.argv contains a NUL byte")
+
+    unknown = set(proposal.args) - {"argv", "cwd"}
+    if unknown:
+        raise NormalizationError(f"shell.exec: unexpected args {sorted(unknown)}")
+
+    cwd = proposal.args.get("cwd")
+    if cwd is not None:
+        cwd_path = _require_absolute(cwd, "args.cwd").resolve()
+        if not cwd_path.is_dir():
+            raise NormalizationError(f"args.cwd {cwd_path} is not a directory")
+        cwd = str(cwd_path)
+
+    # argv[0] is pinned to the resolved binary. A process that reads its own
+    # argv[0] to decide what to be (busybox-style multi-call binaries) must not
+    # be steerable by the model into behaving as something else.
+    args: dict[str, Any] = {"argv": [str(resolved), *argv[1:]]}
+    if cwd is not None:
+        args["cwd"] = cwd
+
+    return ToolProposal(tool=proposal.tool, target=str(resolved), args=args)

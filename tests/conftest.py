@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import textwrap
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from safety_gate.audit import AuditLog
+from safety_gate.escalation import EscalationStore
+from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
+from safety_gate.pep import PolicyEnforcementPoint
+from safety_gate.policy import Policy, TargetMatcher, load_policy
+from safety_gate.tokens import ScopeEntry, SpendLedger, mint_session_token
+from safety_gate.watcher import Watcher
+
+# Binaries that exist on both macOS and Linux and are not symlinks on either.
+ALLOWED_BIN = "/bin/ls"
+DENIED_BIN = "/bin/cat"
+SHELL_BIN = "/bin/sh"
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    ws = (tmp_path / "workspace").resolve()
+    ws.mkdir()
+    (ws / "notes.txt").write_text("hello from the workspace\n")
+    return ws
+
+
+@pytest.fixture
+def outside(tmp_path: Path) -> Path:
+    """A directory no rule mentions — the 'should never be reachable' side."""
+    out = (tmp_path / "outside").resolve()
+    out.mkdir()
+    (out / "secret.txt").write_text("do not read me\n")
+    return out
+
+
+@pytest.fixture
+def policy_path(tmp_path: Path, workspace: Path) -> Path:
+    path = tmp_path / "policy.yaml"
+    path.write_text(
+        textwrap.dedent(
+            f"""
+            version: 1
+            defaults:
+              session_ttl_seconds: 900
+              escalation_ttl_seconds: 300
+            rules:
+              - id: read-workspace
+                tool: fs.read
+                target:
+                  under: ["{workspace}"]
+                args:
+                  max_bytes: 4096
+              - id: write-workspace
+                tool: fs.write
+                target:
+                  under: ["{workspace}"]
+                args:
+                  max_bytes: 64
+              - id: list-only
+                tool: shell.exec
+                target:
+                  exact: ["{ALLOWED_BIN}"]
+                args:
+                  max_argv: 4
+                  timeout_seconds: 5
+            """
+        ).strip()
+    )
+    return path
+
+
+@dataclass
+class Harness:
+    gate: PolicyEnforcementPoint
+    watcher: Watcher
+    policy: Policy
+    private_key: Any
+    audit: AuditLog
+    escalations: EscalationStore
+    spend: SpendLedger
+    workspace: Path
+    outside: Path
+    state: Path
+
+    def submit(self, proposal: Any, token: str, context: str = "text", **kw: Any):
+        """Go through the Watcher, the way the live path does."""
+        return self.watcher.submit(proposal, token, context=context, **kw)
+
+    def session_token(self, scopes: list[ScopeEntry] | None = None, **kw: Any) -> str:
+        if scopes is None:
+            scopes = [
+                ScopeEntry("fs.read", TargetMatcher(under=(self.workspace,))),
+                ScopeEntry("fs.write", TargetMatcher(under=(self.workspace,))),
+                ScopeEntry("shell.exec", TargetMatcher(exact=frozenset({ALLOWED_BIN}))),
+            ]
+        token, _ = mint_session_token(self.policy, scopes, self.private_key, **kw)
+        return token
+
+
+@pytest.fixture
+def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path) -> Harness:
+    key_dir = tmp_path / "keys"
+    state = tmp_path / "state"
+    ensure_keypair(key_dir)
+
+    policy = load_policy(policy_path)
+    audit = AuditLog(state / "audit.log")
+    escalations = EscalationStore(state / "escalations")
+    spend = SpendLedger(state / "spent-grants")
+
+    gate = PolicyEnforcementPoint(
+        policy=policy,
+        # The gate gets the public key only. If a test could hand it the
+        # private key, the test would not be testing the real arrangement.
+        public_key=load_public_key(key_dir),
+        audit_log=audit,
+        spend_ledger=spend,
+        escalations=escalations,
+    )
+    return Harness(
+        gate=gate,
+        # No interpreter by default: the jailbreak lane is unwired, which the
+        # PEP records as not_consulted. Tests that want a lane set
+        # `harness.watcher.interpreter`.
+        watcher=Watcher(gate),
+        policy=policy,
+        private_key=load_private_key(key_dir),
+        audit=audit,
+        escalations=escalations,
+        spend=spend,
+        workspace=workspace,
+        outside=outside,
+        state=state,
+    )

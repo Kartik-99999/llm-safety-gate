@@ -1,6 +1,13 @@
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
+
+# Gate runtime state. None of this belongs in version control: .gate/keys holds
+# the Ed25519 signing key, and .gate/state holds the audit chain and the
+# escalation queue for one deployment.
+.gate/
 .keys/
 workspace/
 audit/
+policy/policy.yaml
