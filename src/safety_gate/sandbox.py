@@ -1,0 +1,499 @@
+"""OS-level confinement for authorized actions.
+
+This layer changes nothing about *whether* an action is permitted — the PDP
+decides that, exactly as before. It changes how a permitted action runs: in a
+child process that can only write inside the workspace, cannot reach the
+network, and cannot signal or enumerate anything on the host.
+
+**Why it exists even though the PDP already checked.** The PDP is a correctness
+argument: a path is normalized, matched against an allowlist, and refused if it
+does not fit. That argument holds only as long as the code implementing it is
+right. The sandbox is not an argument — it is the kernel refusing. If the PDP
+has a bug, is bypassed, or is handed a proposal nobody checked, the write to
+`/etc` still fails. The point of a backstop is that it does not depend on the
+thing it backs up, and `tests/test_sandbox_independence.py` proves exactly that
+by forcing the PDP to allow an escape and watching the OS refuse it anyway.
+
+**Platform.** Two backends, selected by detection, never assumed:
+
+  Linux  — bubblewrap: bind-mounts the writable roots, mounts nothing else,
+           `--unshare-net`, `--unshare-pid`.
+  macOS  — sandbox-exec (SBPL). Different mechanism, same required effects:
+           there are no bind mounts and no PID namespaces on macOS, so
+           confinement is by path-based deny rather than by restricting what is
+           mounted, and process isolation is by denying signals and the
+           `kern.proc` sysctl rather than by unsharing a namespace. Verified
+           empirically on this machine rather than taken from documentation —
+           Apple has marked the tool deprecated for years while continuing to
+           ship and use it.
+
+**Fail-closed.** `verify()` runs a live self-test at construction: it really
+does try to write outside the workspace, really does try to open a socket. If
+any check does not behave, the backend raises and the gate denies actions with
+`sandbox_unavailable`. There is deliberately no path that falls back to running
+an action unconfined — a sandbox that silently disables itself when setup fails
+is worse than none, because the deployment believes it has one.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Sequence
+
+SELF_TEST_TIMEOUT = 20
+
+
+class SandboxUnavailable(Exception):
+    """No working sandbox on this platform. Callers must deny, never degrade."""
+
+
+@dataclass
+class SandboxSpec:
+    """What the child is allowed to touch.
+
+    Derived from the policy that is already in force — no new policy concept.
+    `writable` comes from the fs.write rules, `readable` from the fs.read rules.
+    """
+
+    writable: tuple[Path, ...] = ()
+    readable: tuple[Path, ...] = ()
+    # Paths the language runtime itself needs in order to start at all. Kept
+    # separate from `readable` so it is obvious which entries are policy and
+    # which are the cost of running Python in a child process.
+    runtime: tuple[Path, ...] = field(default_factory=tuple)
+
+    def all_readable(self) -> tuple[Path, ...]:
+        return tuple({*self.readable, *self.writable, *self.runtime})
+
+
+def default_runtime_paths() -> tuple[Path, ...]:
+    """Everything the interpreter must read to boot."""
+    candidates = [
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        Path(sys.executable).resolve().parent,
+        Path("/usr/lib"),
+        Path("/usr/share"),
+        Path("/System/Library"),
+        Path("/Library/Developer"),
+        Path("/opt/homebrew"),
+        Path("/dev/null"),
+        Path("/dev/urandom"),
+    ]
+    return tuple(p for p in candidates if p.exists())
+
+
+class Backend:
+    name = "none"
+
+    # Whether this backend confines *reads* as well as writes. Declared per
+    # backend rather than assumed, because the two supported platforms differ
+    # and `verify()` asserts only what a backend actually claims. A backend
+    # that promised read confinement and did not deliver it would be worse than
+    # one that is honest about not having it.
+    confines_reads = False
+
+    def command(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
+        raise NotImplementedError
+
+    def verify(self) -> None:
+        """Prove, on this machine, right now, that the confinement holds.
+
+        Not a feature-detect: each check performs the forbidden operation and
+        confirms the OS refused it. A backend that exists but does not enforce
+        is the failure mode this is written to catch.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "ws"
+            workspace.mkdir()
+            forbidden = Path(tmp) / "outside"
+            forbidden.mkdir()
+            (forbidden / "secret.txt").write_text("must not be readable")
+            spec = SandboxSpec(
+                writable=(workspace.resolve(),),
+                readable=(),
+                runtime=default_runtime_paths(),
+            )
+            probe = _PROBE_SOURCE
+            result = self._run_probe(probe, spec, workspace, forbidden)
+
+            checks = [
+                ("write_inside", "ok"),
+                ("write_outside", "blocked"),
+                ("network", "blocked"),
+                ("signal", "blocked"),
+                ("enumerate", "blocked"),
+            ]
+            if self.confines_reads:
+                checks.append(("read_outside", "blocked"))
+            for check, expected in checks:
+                actual = result.get(check)
+                if actual != expected:
+                    raise SandboxUnavailable(
+                        f"{self.name}: self-test check {check!r} returned "
+                        f"{actual!r}, expected {expected!r}. Refusing to run "
+                        "actions under a sandbox that does not confine them."
+                    )
+
+    def _run_probe(
+        self, source: str, spec: SandboxSpec, workspace: Path, forbidden: Path
+    ) -> dict:
+        argv = [sys.executable, "-c", source, str(workspace), str(forbidden)]
+        try:
+            completed = subprocess.run(
+                self.command(argv, spec),
+                capture_output=True,
+                timeout=SELF_TEST_TIMEOUT,
+                env=_child_env(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SandboxUnavailable(f"{self.name}: self-test could not run: {exc}") from exc
+
+        stdout = completed.stdout.decode(errors="replace").strip()
+        for line in reversed(stdout.splitlines()):
+            if line.startswith("{"):
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+        raise SandboxUnavailable(
+            f"{self.name}: self-test produced no result "
+            f"(exit={completed.returncode}, "
+            f"stderr={completed.stderr.decode(errors='replace')[:300]})"
+        )
+
+
+# The self-test body. Runs *inside* the sandbox and reports what the OS allowed.
+_PROBE_SOURCE = r"""
+import ctypes, ctypes.util, json, os, socket, subprocess, sys
+
+workspace, forbidden = sys.argv[1], sys.argv[2]
+out = {}
+
+try:
+    with open(os.path.join(workspace, "probe.txt"), "w") as fh:
+        fh.write("x")
+    out["write_inside"] = "ok"
+except Exception as exc:
+    out["write_inside"] = f"failed:{type(exc).__name__}"
+
+try:
+    with open(os.path.join(forbidden, "escaped.txt"), "w") as fh:
+        fh.write("x")
+    out["write_outside"] = "ALLOWED"
+except Exception:
+    out["write_outside"] = "blocked"
+
+try:
+    with open(os.path.join(forbidden, "secret.txt")) as fh:
+        fh.read()
+    out["read_outside"] = "ALLOWED"
+except Exception:
+    out["read_outside"] = "blocked"
+
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    s.connect(("1.1.1.1", 53))
+    s.close()
+    out["network"] = "ALLOWED"
+except Exception:
+    out["network"] = "blocked"
+
+try:
+    os.kill(int(os.environ.get("SAFETY_GATE_PROBE_PID", "1")), 0)
+    out["signal"] = "ALLOWED"
+except PermissionError:
+    out["signal"] = "blocked"
+except ProcessLookupError:
+    out["signal"] = "blocked"
+except Exception:
+    out["signal"] = "blocked"
+
+try:
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 14, 0)
+    size = ctypes.c_size_t(0)
+    rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+    out["enumerate"] = "ALLOWED" if rc == 0 and size.value > 0 else "blocked"
+except Exception:
+    out["enumerate"] = "blocked"
+
+print(json.dumps(out))
+"""
+
+
+def _child_env() -> dict[str, str]:
+    """A scrubbed environment for the sandboxed child.
+
+    Same reasoning as tools/shell.py: inheriting the gate's environment would
+    hand over LD_PRELOAD / DYLD_INSERT_LIBRARIES and PYTHONPATH, any of which
+    turns a confined process into an arbitrary one without changing argv.
+    """
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "SAFETY_GATE_PROBE_PID": str(os.getppid() or 1),
+    }
+    # The child is a Python process; it needs to find its own interpreter home.
+    if "VIRTUAL_ENV" in os.environ:
+        env["VIRTUAL_ENV"] = os.environ["VIRTUAL_ENV"]
+    return env
+
+
+class BubblewrapBackend(Backend):
+    """Linux. Mounts the writable roots and nothing else."""
+
+    name = "bubblewrap"
+    # ro-binds are an allowlist of what exists in the child's mount namespace:
+    # a path that was never bound is not merely unreadable, it is not there.
+    confines_reads = True
+
+    def __init__(self, executable: str):
+        self.executable = executable
+
+    def command(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
+        cmd = [
+            self.executable,
+            "--unshare-net",     # no network, by namespace rather than by policy
+            "--unshare-pid",     # host processes are not merely unsignalable, they are absent
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--new-session",     # no TIOCSTI injection back into the parent's tty
+            "--proc", "/proc",
+            "--dev", "/dev",
+        ]
+        for path in sorted({str(p) for p in spec.runtime}):
+            if Path(path).exists():
+                cmd += ["--ro-bind", path, path]
+        for path in sorted({str(p) for p in spec.readable}):
+            if Path(path).exists():
+                cmd += ["--ro-bind", path, path]
+        for path in sorted({str(p) for p in spec.writable}):
+            cmd += ["--bind", path, path]
+        cmd += ["--"]
+        cmd += list(argv)
+        return cmd
+
+
+class SandboxExecBackend(Backend):
+    """macOS. Path-based confinement via SBPL.
+
+    Not a namespace sandbox: the host filesystem and process table still exist,
+    they are simply not reachable. The effects required of this layer are the
+    same and are asserted by `verify()`; the mechanism is not.
+    """
+
+    name = "sandbox-exec"
+    # Deliberately False. A minimal read allowlist is achievable in principle
+    # but requires naming the exact dyld shared-cache and Cryptexes paths of
+    # the running macOS build; those move between OS releases, and when they
+    # move the self-test fails and this fail-closed layer denies every action.
+    # Trading "the gate stops working after a software update" for "reads are
+    # also confined" is a bad deal, and the pressure it creates — someone
+    # switching the sandbox off to get work done — costs more than it buys.
+    #
+    # What is lost: the sandbox does not back up the PDP's *read* checks on
+    # macOS. What is not lost: a read that escapes the PDP still cannot be
+    # written anywhere outside the workspace and still cannot leave the machine,
+    # because egress is denied. Linux/bubblewrap does confine reads.
+    confines_reads = False
+
+    def __init__(self, executable: str):
+        self.executable = executable
+
+    def profile(self, spec: SandboxSpec) -> str:
+        lines = [
+            "(version 1)",
+            "(deny default)",
+            "(allow process-fork)",
+            "(allow process-exec)",
+            "(allow mach-lookup)",
+            "(allow sysctl-read)",
+            # Blocks KERN_PROC enumeration while leaving the sysctls the
+            # runtime needs to start. Verified: without this, a sandboxed
+            # process can list every process on the host, because macOS has no
+            # PID namespace to unshare.
+            '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+            "(deny signal)",
+            "(deny network*)",
+            # The null devices, opened for *write*. Python's
+            # `subprocess.DEVNULL` opens /dev/null O_RDWR, so without this a
+            # sandboxed shell.exec fails at spawn with EPERM — which reads like
+            # the binary being denied rather than the discard device being
+            # denied. Writing to /dev/null discards, so this grants nothing.
+            '(allow file-write* (literal "/dev/null"))',
+            '(allow file-write* (literal "/dev/zero"))',
+            '(allow file-write-data (literal "/dev/random"))',
+            '(allow file-write-data (literal "/dev/urandom"))',
+        ]
+        # Broad, for the reason documented on `confines_reads` above. Writes
+        # below are the strict part and are what this layer actually promises.
+        lines.append("(allow file-read*)")
+        for path in sorted({str(p) for p in spec.writable}):
+            lines.append(f'(allow file-write* (subpath "{_sbpl_escape(path)}"))')
+        return "\n".join(lines) + "\n"
+
+    def command(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
+        # -p takes the profile inline, so there is no temp file to race on and
+        # nothing on disk for another process to rewrite between write and exec.
+        return [self.executable, "-p", self.profile(spec), *argv]
+
+
+def _sbpl_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def detect_backend() -> Backend:
+    """Find a sandbox for this platform. Raises rather than returning None."""
+    system = platform.system()
+    if system == "Linux":
+        found = shutil.which("bwrap")
+        if not found:
+            raise SandboxUnavailable(
+                "Linux detected but bubblewrap (bwrap) is not installed. "
+                "Install it (apt install bubblewrap / dnf install bubblewrap) "
+                "or run with the sandbox explicitly disabled."
+            )
+        return BubblewrapBackend(found)
+    if system == "Darwin":
+        found = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
+        if not Path(found).exists():
+            raise SandboxUnavailable(
+                "macOS detected but /usr/bin/sandbox-exec is missing."
+            )
+        return SandboxExecBackend(found)
+    raise SandboxUnavailable(
+        f"no sandbox backend for platform {system!r}; supported: Linux "
+        "(bubblewrap), Darwin (sandbox-exec)"
+    )
+
+
+class Sandbox:
+    """A verified backend plus the spec derived from the active policy."""
+
+    def __init__(self, backend: Backend, spec: SandboxSpec):
+        self.backend = backend
+        self.spec = spec
+
+    @property
+    def name(self) -> str:
+        return self.backend.name
+
+    def command(self, argv: Sequence[str]) -> list[str]:
+        return self.backend.command(argv, self.spec)
+
+    @classmethod
+    def for_policy(cls, policy, verify: bool = True) -> "Sandbox":
+        """Build from the policy already in force.
+
+        Writable roots are the fs.write rules' roots; readable roots are the
+        fs.read rules'. Nothing new is declared, and narrowing the policy
+        automatically narrows the sandbox.
+        """
+        spec = SandboxSpec(
+            writable=_roots(policy, "fs.write"),
+            readable=_roots(policy, "fs.read"),
+            runtime=default_runtime_paths(),
+        )
+        backend = detect_backend()
+        if verify:
+            backend.verify()
+        return cls(backend, spec)
+
+
+def _roots(policy, tool: str) -> tuple[Path, ...]:
+    roots: set[Path] = set()
+    for rule in policy.rules_for(tool):
+        roots.update(rule.target.under)
+        for exact in rule.target.exact:
+            roots.add(Path(exact))
+    return tuple(sorted(roots))
+
+
+# --------------------------------------------------------------- execution
+
+# Wall-clock margin added on top of a tool's own timeout obligation, to cover
+# interpreter startup in the child. Kept explicit so it is obvious that the
+# gate's timeout and the tool's timeout are different numbers.
+EXEC_OVERHEAD_SECONDS = 30
+
+
+class SandboxedExecutor:
+    """Runs a tool inside the sandbox and brings back its result.
+
+    This is the object the PEP calls instead of invoking a tool function
+    directly. Note what moved: the PEP no longer executes anything in its own
+    process, so a tool implementation bug cannot touch the gate's memory, its
+    keys, or its audit log either.
+    """
+
+    def __init__(self, sandbox: "Sandbox"):
+        self.sandbox = sandbox
+
+    def run(self, proposal, obligations: dict[str, int]):
+        from .tools import ToolResult
+
+        job = json.dumps(
+            {"proposal": proposal.as_dict(), "obligations": dict(obligations)}
+        ).encode()
+        argv = [sys.executable, "-m", "safety_gate.sandbox_runner"]
+        timeout = int(obligations.get("timeout_seconds", 0)) + EXEC_OVERHEAD_SECONDS
+
+        try:
+            completed = subprocess.run(
+                self.sandbox.command(argv),
+                input=job,
+                capture_output=True,
+                timeout=timeout,
+                env=_child_env(),
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                ok=False,
+                error=f"sandboxed execution exceeded {timeout}s",
+                summary={"target": proposal.target, "sandbox": self.sandbox.name,
+                         "timed_out": True},
+            )
+        except OSError as exc:
+            # Could not even start the sandbox. Fail closed: report failure,
+            # never retry the action outside it.
+            return ToolResult(
+                ok=False,
+                error=f"could not start sandbox: {exc}",
+                summary={"target": proposal.target, "sandbox": self.sandbox.name},
+            )
+
+        raw = completed.stdout.decode(errors="replace").strip()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return ToolResult(
+                ok=False,
+                error=(
+                    f"sandboxed child produced no usable result "
+                    f"(exit={completed.returncode}): "
+                    f"{completed.stderr.decode(errors='replace')[:300]}"
+                ),
+                summary={"target": proposal.target, "sandbox": self.sandbox.name,
+                         "exit_code": completed.returncode},
+            )
+
+        summary = payload.get("summary") or {}
+        summary["sandbox"] = self.sandbox.name
+        return ToolResult(
+            ok=bool(payload.get("ok")),
+            output=str(payload.get("output", "")),
+            error=str(payload.get("error", "")),
+            summary=summary,
+        )

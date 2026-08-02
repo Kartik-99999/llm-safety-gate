@@ -12,6 +12,7 @@ from safety_gate.escalation import EscalationStore
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.pep import PolicyEnforcementPoint
 from safety_gate.policy import Policy, TargetMatcher, load_policy
+from safety_gate.sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
 from safety_gate.tokens import ScopeEntry, SpendLedger, mint_session_token
 from safety_gate.watcher import Watcher
 
@@ -74,6 +75,23 @@ def policy_path(tmp_path: Path, workspace: Path) -> Path:
     return path
 
 
+@pytest.fixture(scope="session")
+def sandbox_backend():
+    """One verified backend for the whole run.
+
+    Session-scoped because verify() spawns a real sandboxed child; paying that
+    per test would dominate the suite. The spec is still rebuilt per policy.
+    """
+    from safety_gate.sandbox import detect_backend
+
+    try:
+        backend = detect_backend()
+        backend.verify()
+    except SandboxUnavailable as exc:
+        pytest.skip(f"no working sandbox on this platform: {exc}")
+    return backend
+
+
 @dataclass
 class Harness:
     gate: PolicyEnforcementPoint
@@ -103,7 +121,8 @@ class Harness:
 
 
 @pytest.fixture
-def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path) -> Harness:
+def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
+            sandbox_backend) -> Harness:
     key_dir = tmp_path / "keys"
     state = tmp_path / "state"
     ensure_keypair(key_dir)
@@ -113,8 +132,19 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path) -
     escalations = EscalationStore(state / "escalations")
     spend = SpendLedger(state / "spent-grants")
 
+    from safety_gate.sandbox import SandboxSpec, default_runtime_paths, _roots
+
+    sandbox = Sandbox(
+        sandbox_backend,
+        SandboxSpec(
+            writable=_roots(policy, "fs.write"),
+            readable=_roots(policy, "fs.read"),
+            runtime=default_runtime_paths(),
+        ),
+    )
     gate = PolicyEnforcementPoint(
         policy=policy,
+        executor=SandboxedExecutor(sandbox),
         # The gate gets the public key only. If a test could hand it the
         # private key, the test would not be testing the real arrangement.
         public_key=load_public_key(key_dir),

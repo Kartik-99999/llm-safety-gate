@@ -31,6 +31,7 @@ class DenyReason(str, Enum):
     ARG_CONSTRAINT = "arg_constraint"
     NOT_ESCALATABLE = "not_escalatable"        # no human approval can reach it
     AUDIT_WRITE_FAILED = "audit_write_failed"  # unrecordable, therefore not permitted
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"  # unconfinable, therefore not permitted
     INVALID_GRANT = "invalid_grant"
     GRANT_EXPIRED = "grant_expired"
     GRANT_SPENT = "grant_spent"

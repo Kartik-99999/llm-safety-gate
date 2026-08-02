@@ -4,7 +4,7 @@ A deterministic authorization boundary for a local, tool-using LLM. The model
 emits a *proposal*; a non-LLM component decides whether it becomes an action;
 the enforcement layer — not the agent — writes the record.
 
-**Status: P0 complete.** PDP/PEP, capability tokens, escalation, audit log, a
+**Status: P0 complete; P1 sandbox landed.** PDP/PEP, capability tokens, escalation, audit log, a
 local Ollama agent, and the jailbreak classifier lane all work end to end, with
 the lane wired into the live path via the Watcher.
 
@@ -22,6 +22,8 @@ audit.py       hash-chained append-only log, written by the PEP alone
 escalation.py  tickets for out-of-policy actions a human can approve
 interpreter/   jailbreak lane (Prompt Guard 2) — a soft signal, never a gate
 watcher.py     resolves signals (HTTP, timeouts) then submits to the gate
+sandbox.py     OS-level confinement — the backstop that doesn't trust the PDP
+sandbox_runner.py  the child that performs an action, inside the sandbox
 agent.py       Ollama agent — imports the Watcher, knows nothing about tools/
 cli.py         operator side; holds the signing key
 ```
@@ -69,11 +71,62 @@ refusal.
 `huggingface.co/meta-llama/Llama-Prompt-Guard-2-22M`, then `hf auth login` (or
 set `HF_TOKEN`). Without them the corpus tests skip; everything else runs.
 
+## OS sandbox
+
+Every authorized action runs in a child process that can only write inside the
+workspace, cannot reach the network, and cannot signal or enumerate host
+processes. The PDP still decides allow/deny exactly as before — this changes
+only *how* a permitted action runs.
+
+The point is independence. The PDP is a correctness argument; the sandbox is
+the kernel refusing. `tests/test_sandbox_independence.py` forces the PDP to
+allow a write outside the workspace (and separately disables normalization too)
+and asserts the write still fails — each test first asserting the decision
+really was `allow`, so a regression that quietly restores the PDP check fails
+rather than hollowing the test out.
+
+| | Linux | macOS |
+|---|---|---|
+| backend | bubblewrap | sandbox-exec (SBPL) |
+| writes | bind-mount workspace only | path allowlist |
+| reads | confined (unbound = absent) | **not confined** — see below |
+| network | `--unshare-net` | `(deny network*)` |
+| host processes | `--unshare-pid` | `(deny signal)` + deny `kern.proc` sysctl |
+
+**Fail-closed.** `verify()` runs a live self-test at startup that actually
+attempts each forbidden operation. If any check does not behave, the gate denies
+actions with `sandbox_unavailable` and says why. There is no path that falls
+back to running unconfined — a sandbox that silently disables itself is worse
+than none, because the deployment believes it has one.
+
+**macOS does not confine reads, on purpose.** A minimal read allowlist is
+achievable but must name the exact dyld shared-cache and Cryptexes paths of the
+running build; those move between OS releases, and when they move the self-test
+fails and this fail-closed layer denies everything. "The gate stops working
+after a software update" is a worse outcome, and the pressure it creates —
+someone switching the sandbox off — costs more than it buys. Declared as
+`confines_reads = False` and asserted as such, so if it is ever added the test
+fails and forces the claim to be updated. A read that escapes the PDP still
+cannot be written outside the workspace and still cannot leave the machine.
+
+**Cost: ~86 ms per action** (measured, `sandbox-exec`, this machine). The
+sandbox is the small part:
+
+| component | median |
+|---|---|
+| `sandbox-exec` wrapper | ~7 ms |
+| Python interpreter startup | ~21 ms |
+| importing `safety_gate` in the child | ~56 ms |
+
+The dominant cost is our own package import — the child pulls in `cryptography`
+and `PyJWT` via `safety_gate/__init__` despite holding no keys. Making that
+lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
+
 ## Try it
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 146 tests, 9 skipped
+pytest                                     # 168 tests, 9 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)

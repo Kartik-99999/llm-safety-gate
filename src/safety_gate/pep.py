@@ -48,6 +48,7 @@ from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
 from .policy import Policy, load_policy
+from .sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
 from .proposal import ToolProposal
 from .tokens import Grant, GrantError, SpendLedger, verify_token
 
@@ -136,6 +137,8 @@ class PolicyEnforcementPoint:
         audit_log: AuditLog,
         spend_ledger: SpendLedger,
         escalations: EscalationStore,
+        executor: SandboxedExecutor | None = None,
+        sandbox_error: str | None = None,
     ):
         self.policy = policy
         # Public key only. This process cannot mint a grant for itself even if
@@ -144,6 +147,16 @@ class PolicyEnforcementPoint:
         self._audit = audit_log
         self._spend = spend_ledger
         self._escalations = escalations
+        # The only thing that executes anything. None means no verified
+        # sandbox: the gate then denies actions rather than running them
+        # unconfined. `sandbox_error` carries the reason so the denial explains
+        # itself instead of looking like a policy decision.
+        self._executor = executor
+        self._sandbox_error = sandbox_error
+
+    @property
+    def sandbox_name(self) -> str | None:
+        return self._executor.sandbox.name if self._executor else None
 
     @classmethod
     def from_paths(
@@ -153,12 +166,25 @@ class PolicyEnforcementPoint:
         state_dir: str | Path,
     ) -> "PolicyEnforcementPoint":
         state = Path(state_dir)
+        policy = load_policy(policy_path)
+
+        # Built and *verified* here. A sandbox that cannot prove it confines is
+        # treated exactly like one that is absent.
+        executor: SandboxedExecutor | None = None
+        sandbox_error: str | None = None
+        try:
+            executor = SandboxedExecutor(Sandbox.for_policy(policy))
+        except SandboxUnavailable as exc:
+            sandbox_error = str(exc)
+
         return cls(
-            policy=load_policy(policy_path),
+            policy=policy,
             public_key=load_public_key(Path(key_dir)),
             audit_log=AuditLog(state / "audit.log"),
             spend_ledger=SpendLedger(state / "spent-grants"),
             escalations=EscalationStore(state / "escalations"),
+            executor=executor,
+            sandbox_error=sandbox_error,
         )
 
     # ---------------------------------------------------------------- dispatch
@@ -271,7 +297,24 @@ class PolicyEnforcementPoint:
                 signals=resolved,
             )
 
-        # 6. A one-shot grant is claimed here, immediately before the action and
+        # 6. No verified sandbox, no action. Deliberately checked *after* the
+        #    PDP so that denials still record their real reason, and *before*
+        #    execution so that nothing ever runs unconfined. There is no branch
+        #    here that proceeds without `self._executor`.
+        if self._executor is None:
+            return self._refuse(
+                deny(
+                    DenyReason.SANDBOX_UNAVAILABLE,
+                    "no verified OS sandbox is available, so this action cannot "
+                    f"be confined and will not be run: {self._sandbox_error}",
+                ),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=raw_proposal,
+                signals=resolved,
+            )
+
+        # 7. A one-shot grant is claimed here, immediately before the action and
         #    after the decision — so a mismatched digest does not burn it, and
         #    two concurrent dispatches cannot both spend it.
         if grant.is_oneshot and not self._spend.try_spend(grant.jti):
@@ -390,24 +433,13 @@ class PolicyEnforcementPoint:
             },
         )
 
-        fn = tool_registry.get(proposal.tool)
-        if fn is None:
-            # Only reachable if the registry and the policy vocabulary drift
-            # apart. Fail closed and say so rather than guessing.
-            return self._refuse(
-                deny(DenyReason.UNKNOWN_TOOL, f"no implementation for {proposal.tool}"),
-                session_id=grant.session_id,
-                proposal=proposal,
-                raw=None,
-            )
-
         # Past this point the action has happened and cannot be taken back, so
         # a failure to write the *outcome* record must not be reported as a
         # refusal — that would be a different lie from the one we are avoiding.
         # The authorization record above is already durable, so the trail still
         # shows what was permitted; what goes missing is how it turned out.
         try:
-            result = fn(proposal, dict(decision.obligations))
+            result = self._executor.run(proposal, dict(decision.obligations))
         except Exception as exc:  # noqa: BLE001 - never lose the execution record
             incomplete = self._record_outcome(
                 {
