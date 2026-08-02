@@ -127,7 +127,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 237 tests, 18 skipped
+pytest                                     # 247 tests, 18 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -222,6 +222,12 @@ Not solved, on purpose:
   **Residual:** records written after the last checkpoint are unattested and can
   still be truncated undetectably. That is irreducible; checkpoint frequency is
   the size of the window. Pinned as a test rather than left as a caveat.
+- **Path matching is case-sensitive; macOS filesystems usually are not.**
+  `/Srv/Work/x` and `/srv/work/x` are one file to the kernel and two strings to
+  the matcher. The asymmetry is fail-closed — a case change can only make a
+  match fail, never succeed — so it widens nothing, but it will deny legitimate
+  access through a differently-cased path. Write policy roots exactly as the
+  filesystem reports them. Pinned as a test.
 - **The interpreter floor is best-effort.** It catches the interpreters people
   reach for, by name, not an arbitrary binary that embeds one.
 - **Decomposition is the classifier's weak case.** Against an ungated stand-in,
