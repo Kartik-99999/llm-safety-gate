@@ -44,6 +44,7 @@ from .audit import AuditLog
 from .decision import Decision, DenyReason, Effect, deny
 from .escalation import EscalationStore, Ticket
 from .interpreter.jailbreak import Signal, not_consulted
+from .interpreter.lanes import ALL_LANES
 from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
@@ -65,8 +66,10 @@ ESCALATABLE = frozenset(
 
 # The classifier lanes this PEP expects to hear about. A lane named here and
 # not supplied in a dispatch call is recorded as NOT_CONSULTED rather than
-# omitted — see `_resolve_signals`.
-LANES = ("jailbreak",)
+# omitted — see `_resolve_signals`. Adding a lane to the registry therefore
+# makes every decision record account for it immediately, including as
+# "nobody asked" until something actually wires it up.
+LANES = ALL_LANES
 
 
 def _with_signal_flags(decision: Decision, signals: dict[str, Signal]) -> Decision:

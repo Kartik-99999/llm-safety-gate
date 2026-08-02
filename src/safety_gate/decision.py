@@ -49,7 +49,15 @@ class DenyReason(str, Enum):
 # would within a day mean nothing, and the flagged-but-allowed rung of the
 # graduated response would be gone. Operational flags are still recorded on
 # every record and are still greppable; they just do not raise the alarm.
-RISK_FLAGS = frozenset({"jailbreak_pattern", "rate_limit_exceeded"})
+def _risk_flags() -> frozenset[str]:
+    # Imported lazily: decision.py is the lowest layer and must not depend on
+    # the interpreter package at import time.
+    from .interpreter.lanes import risk_flags
+
+    return risk_flags() | {"rate_limit_exceeded"}
+
+
+RISK_FLAGS = _risk_flags()
 
 
 @dataclass(frozen=True)

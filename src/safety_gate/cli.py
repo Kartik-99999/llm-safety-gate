@@ -184,12 +184,22 @@ def _watcher(args: argparse.Namespace):
     from .watcher import Watcher
 
     endpoint = None if getattr(args, "no_classifier", False) else args.classifier
-    return Watcher.from_endpoint(
+    watcher = Watcher.from_endpoint(
         _gate(args),
         endpoint,
-        timeout=getattr(args, "classifier_timeout", 2.0),
+        timeout=getattr(args, "classifier_timeout", 3.0),
         rate_limiter=FlagRateLimiter(),
     )
+
+    # Content lanes are off unless a model is named. Off means the three lanes
+    # record themselves as not_consulted on every decision — visibly unwired,
+    # never mistaken for three clean results.
+    model = getattr(args, "content_model", None)
+    if model:
+        from .interpreter.content import LlamaGuardClassifier
+
+        watcher.content = LlamaGuardClassifier(model)
+    return watcher
 
 
 def cmd_propose(args: argparse.Namespace) -> int:
@@ -387,7 +397,11 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
                         help="jailbreak lane endpoint (default: %(default)s)")
     parser.add_argument("--classifier-timeout", type=float, default=2.0)
     parser.add_argument("--no-classifier", action="store_true",
-                        help="leave the lane unwired; logged as not_consulted")
+                        help="leave the jailbreak lane unwired; logged as not_consulted")
+    parser.add_argument("--content-model", default=None,
+                        help="enable the targeting/cbrn_bio/weapons lanes with this "
+                             "guard model (e.g. meta-llama/Llama-Guard-3-1B); "
+                             "omitted means those lanes log as not_consulted")
 
 
 def build_parser() -> argparse.ArgumentParser:
