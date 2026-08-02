@@ -127,7 +127,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 216 tests, 18 skipped
+pytest                                     # 228 tests, 18 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -137,6 +137,7 @@ gate propose '{"tool":"fs.read","target":"/etc/passwd"}'              # DENY + t
 
 gate escalations list
 gate escalations approve esc-xxxxxxxx        # prints a one-shot grant
+gate audit checkpoint                 # sign the head; truncation now detectable
 gate audit verify
 gate dashboard                       # terminal view
 gate dashboard --out report.html     # self-contained page, no network
@@ -209,9 +210,14 @@ Not solved, on purpose:
 - **Parent-directory TOCTOU.** `O_NOFOLLOW` closes the leaf-swap window; a
   parent swapped in the same window is not caught. Needs `openat` component-wise
   or an OS sandbox.
-- **Log truncation.** Dropping records off the *end* leaves a self-consistent
-  chain (pinned as a test). Detecting that needs a signed head anchored where
-  the writer cannot reach — P1.
+- **Log truncation — now mostly closed.** Dropping records off the *end* leaves
+  a self-consistent chain, so the chain alone cannot catch it. `gate audit
+  checkpoint` has the operator sign the current head; `gate audit verify` then
+  fails if the log no longer reaches it. Signed by the operator, never the PEP —
+  the component that writes the log must not be the one that attests to it.
+  **Residual:** records written after the last checkpoint are unattested and can
+  still be truncated undetectably. That is irreducible; checkpoint frequency is
+  the size of the window. Pinned as a test rather than left as a caveat.
 - **The interpreter floor is best-effort.** It catches the interpreters people
   reach for, by name, not an arbitrary binary that embeds one.
 - **Decomposition is the classifier's weak case.** Against an ungated stand-in,

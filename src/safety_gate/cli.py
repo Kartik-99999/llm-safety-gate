@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .audit import AuditLog
+from .audit import AuditLog, CheckpointStore, sign_head, verify_checkpoint
 from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
 from .keys import ensure_keypair, load_private_key, load_public_key
 from .policy import PolicyError, TargetMatcher, load_policy
@@ -360,14 +360,36 @@ def cmd_audit(args: argparse.Namespace) -> int:
     _, state_dir, _ = _paths(args)
     log = AuditLog(state_dir / "audit.log")
 
+    key_dir, _, _ = _paths(args)
+    store = CheckpointStore(state_dir / "audit.checkpoint")
+
+    if args.audit_command == "checkpoint":
+        # Signed by the operator, never by the PEP: the component that writes
+        # the log must not be the one that attests to it.
+        checkpoint = sign_head(log, load_private_key(key_dir))
+        store.save(checkpoint)
+        print(f"signed record {checkpoint.seq} ({checkpoint.hash[:12]}…)")
+        print("truncation back past this point is now detectable")
+        return 0
+
     if args.audit_command == "verify":
         result = log.verify()
-        if result.ok:
-            print(f"chain intact — {result.records} records")
-            return 0
-        print(f"CHAIN BROKEN at record {result.broken_at}: {result.detail}",
-              file=sys.stderr)
-        return 1
+        if not result.ok:
+            print(f"CHAIN BROKEN at record {result.broken_at}: {result.detail}",
+                  file=sys.stderr)
+            return 1
+
+        # The chain being self-consistent does not rule out truncation; only
+        # the operator's signature over an earlier head does.
+        signed = verify_checkpoint(log, store.load(), load_public_key(key_dir))
+        if not signed.ok:
+            print(f"chain intact — {result.records} records", file=sys.stderr)
+            print(f"CHECKPOINT FAILED: {signed.detail}", file=sys.stderr)
+            return 1
+
+        print(f"chain intact — {result.records} records")
+        print(f"checkpoint: {signed.detail}")
+        return 0
 
     records = list(log.records())
     for record in records[-args.n :]:
@@ -487,6 +509,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="verify or read the log")
     audit_sub = p_audit.add_subparsers(dest="audit_command", required=True)
     audit_sub.add_parser("verify")
+    audit_sub.add_parser("checkpoint",
+                          help="sign the current head so truncation is detectable")
     a_tail = audit_sub.add_parser("tail")
     a_tail.add_argument("-n", type=int, default=20)
     p_audit.set_defaults(func=cmd_audit)
