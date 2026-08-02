@@ -127,7 +127,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 247 tests, 18 skipped
+pytest                                     # 272 tests, 18 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)

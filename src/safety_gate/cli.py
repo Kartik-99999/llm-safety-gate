@@ -20,6 +20,7 @@ from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
 from .keys import ensure_keypair, load_private_key, load_public_key
 from .policy import PolicyError, TargetMatcher, load_policy
 from .tokens import (
+    GrantError,
     ScopeEntry,
     SpendLedger,
     mint_oneshot_token,
@@ -525,6 +526,11 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except PolicyError as exc:
         print(f"policy error: {exc}", file=sys.stderr)
+        return 2
+    except GrantError as exc:
+        # Asking for more than the policy ceiling permits is an ordinary
+        # operator mistake — a refusal with a readable reason, not a traceback.
+        print(f"refused: {exc}", file=sys.stderr)
         return 2
     except (KeyError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
