@@ -295,18 +295,32 @@ class SandboxExecBackend(Backend):
     """
 
     name = "sandbox-exec"
-    # Deliberately False. A minimal read allowlist is achievable in principle
-    # but requires naming the exact dyld shared-cache and Cryptexes paths of
-    # the running macOS build; those move between OS releases, and when they
-    # move the self-test fails and this fail-closed layer denies every action.
-    # Trading "the gate stops working after a software update" for "reads are
-    # also confined" is a bad deal, and the pressure it creates — someone
-    # switching the sandbox off to get work done — costs more than it buys.
+    # Deliberately False, and the reason is stronger than "we did not get to
+    # it". Read confinement here was investigated and found not to be
+    # expressible, on this build, by any allowlist of paths:
+    #
+    #   (allow file-read* (subpath "/"))                     -> process starts
+    #   (allow file-read* (subpath "/X")) for every X in /    -> process aborts
+    #
+    # Those two are the same set of files, so the requirement is not a path
+    # this code has failed to name. Something consulted during process startup
+    # is checked against a form that only the root subpath matches, and no
+    # enumeration beneath the top level can therefore succeed. A narrowed
+    # allowlist does not merely leak — it prevents the child from starting at
+    # all, which in a fail-closed layer means denying every action.
+    #
+    # Worth recording because it is the obvious next idea: the dyld shared
+    # cache path *can* be resolved dynamically rather than hardcoded —
+    # `dyld_shared_cache_file_path()` is exported from
+    # /usr/lib/system/libdyld.dylib and returns the running build's path via
+    # ctypes. It does not help. Allowing that exact path, with and without the
+    # Cryptexes tree, still aborts; the shared cache was never the blocker.
     #
     # What is lost: the sandbox does not back up the PDP's *read* checks on
     # macOS. What is not lost: a read that escapes the PDP still cannot be
     # written anywhere outside the workspace and still cannot leave the machine,
-    # because egress is denied. Linux/bubblewrap does confine reads.
+    # because egress is denied. Linux/bubblewrap does confine reads, by not
+    # mounting what it does not bind.
     confines_reads = False
 
     def __init__(self, executable: str):
