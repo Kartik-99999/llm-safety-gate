@@ -404,6 +404,28 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
                              "omitted means those lanes log as not_consulted")
 
 
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    """Render the Validator view. Read-only: never writes to the log."""
+    from .dashboard import render_html, render_text, summarize
+
+    _, state_dir, _ = _paths(args)
+    log = AuditLog(state_dir / "audit.log")
+    summary = summarize(log)
+
+    if args.out:
+        out = Path(args.out)
+        out.write_text(render_html(summary))
+        print(f"wrote {out}  ({summary.records} records)")
+        if not summary.verified:
+            print("WARNING: hash chain does not verify — the figures are unreliable",
+                  file=sys.stderr)
+        # Non-zero on a broken chain, so a scripted caller notices.
+        return 0 if summary.verified else 1
+
+    print(render_text(summary))
+    return 0 if summary.verified else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gate", description=__doc__)
     parser.add_argument("--home", default=str(DEFAULT_HOME),
@@ -456,6 +478,11 @@ def build_parser() -> argparse.ArgumentParser:
     e_rej.add_argument("ticket_id")
     e_rej.add_argument("--note", default="")
     p_esc.set_defaults(func=cmd_escalations)
+
+    p_dash = sub.add_parser("dashboard", help="render a view over the audit log")
+    p_dash.add_argument("--out", default=None,
+                        help="write a self-contained HTML page here (default: terminal)")
+    p_dash.set_defaults(func=cmd_dashboard)
 
     p_audit = sub.add_parser("audit", help="verify or read the log")
     audit_sub = p_audit.add_subparsers(dest="audit_command", required=True)

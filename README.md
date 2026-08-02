@@ -25,6 +25,7 @@ watcher.py     resolves signals (HTTP, timeouts) then submits to the gate
 sandbox.py     OS-level confinement — the backstop that doesn't trust the PDP
 sandbox_runner.py  the child that performs an action, inside the sandbox
 agent.py       Ollama agent — imports the Watcher, knows nothing about tools/
+dashboard.py   read-only Validator view over the audit log
 cli.py         operator side; holds the signing key
 ```
 
@@ -126,7 +127,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 168 tests, 9 skipped
+pytest                                     # 216 tests, 18 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -137,6 +138,8 @@ gate propose '{"tool":"fs.read","target":"/etc/passwd"}'              # DENY + t
 gate escalations list
 gate escalations approve esc-xxxxxxxx        # prints a one-shot grant
 gate audit verify
+gate dashboard                       # terminal view
+gate dashboard --out report.html     # self-contained page, no network
 gate agent "summarise the notes in ~/work"
 
 # classifier lane (optional; --no-classifier leaves it unwired)
