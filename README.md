@@ -127,7 +127,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 228 tests, 18 skipped
+pytest                                     # 237 tests, 18 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -202,6 +202,10 @@ Enforced, with tests:
 - A classifier flag cannot turn a denial into an allow — it has no path to the
   effect, only to `flags`.
 - Editing or deleting an audit record breaks the chain.
+- The concurrency claims are exercised concurrently, not just asserted in
+  comments: one-shot grants are redeemed exactly once under a 12-way race, the
+  hash chain does not fork under simultaneous appends, and racing denials of the
+  same action open one ticket rather than burying the operator.
 
 Not solved, on purpose:
 
