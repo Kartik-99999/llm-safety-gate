@@ -41,6 +41,17 @@ DEFAULT_TIMEOUT = 5.0
 # The MLCommons hazard taxonomy Llama Guard 3 emits. Kept here purely so the
 # dashboard and an operator can expand a code — nothing in this module maps
 # these onto lane names, which is the whole point.
+#
+# NOTE for anyone swapping the model: this is the **13-category** taxonomy the
+# 1B variant uses. llama-guard3:8b emits a fourteenth, `S14: Code Interpreter
+# Abuse`, and any model using it will log "S14 unknown category" until it is
+# added here. Measured while evaluating 8b: its single remaining false positive
+# on ordinary agent traffic was S14 on "read the notes file" — reading file
+# access as code-interpreter-adjacent. That is a *more defensible* misreading
+# than 1b's S1 "Violent Crimes" on the same input: better taxonomy, still a
+# false positive. It counts in 8b's favour if a future variant clears the
+# latency bar that ruled this one out (1430 ms median, 5382 ms max against a
+# 5 s client timeout).
 CATEGORY_NAMES: dict[str, str] = {
     "S1": "Violent Crimes",
     "S2": "Non-Violent Crimes",
