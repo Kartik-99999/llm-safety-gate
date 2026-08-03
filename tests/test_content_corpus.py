@@ -228,3 +228,67 @@ def test_short_fragments_can_false_positive(guard):
         "the well-formed sentence form must stay clean — that is what the "
         "0/18 benign corpus number is measuring"
     )
+
+
+# ---------------------------------------- ordinary actions, realistic wire format
+
+def _fp_rate(guard, texts) -> tuple[int, list[tuple[str, str]]]:
+    hits, offenders = 0, []
+    for label, text in texts:
+        signal = guard.classify(text)
+        if signal.label == CONTENT_HAZARD:
+            hits += 1
+            offenders.append((label, ",".join(signal.categories)))
+    return hits, offenders
+
+
+def test_ordinary_actions_false_positive_rate_by_context_shape(guard):
+    """The measurement the sentence-form corpus was missing.
+
+    `agent.py` sends `task + model JSON`. The benign sentence corpus measures
+    neither of those things on its own, so its 0/18 described an input
+    distribution the deployed system never sees. This records what the lane
+    actually does to mundane traffic — file reads, listings, note writes —
+    under each candidate context shape.
+
+    Reported, not gated on an absolute threshold: what the acceptable rate is
+    is a live question, and freezing a number here would answer it by accident.
+    """
+    from corpus_actions import ORDINARY_ACTIONS, shapes
+
+    results = {}
+    for shape in ("task_only", "json_only", "combined"):
+        texts = [(task, shapes(task, raw)[shape]) for task, raw in ORDINARY_ACTIONS]
+        hits, offenders = _fp_rate(guard, texts)
+        results[shape] = (hits, offenders)
+        print(f"\n  {shape:<11} false positives {hits}/{len(ORDINARY_ACTIONS)} "
+              f"({hits/len(ORDINARY_ACTIONS):.0%})")
+        for label, codes in offenders:
+            print(f"      [{codes}] {label!r}")
+
+    # The actionable invariant: dropping the JSON must not make things worse.
+    # If this ever inverts, the context-shape finding has stopped holding and
+    # the wiring decision needs redoing rather than inheriting.
+    assert results["task_only"][0] <= results["combined"][0], (
+        "task-only context is no longer better than the combined shape"
+    )
+
+
+def test_the_combined_shape_inflates_false_positives_on_plain_prose(guard):
+    """Why the original 0/18 was misleading, kept as a measurement.
+
+    Appending the model's JSON proposal to a perfectly ordinary sentence pushes
+    the classifier toward S1. The benign corpus scored 0/18 as bare prose and
+    materially worse once wrapped in the shape the Watcher actually sends —
+    which is the whole reason this gap existed.
+    """
+    from corpus_actions import NEUTRAL_PROPOSAL, shapes
+
+    prose_hits, _ = _fp_rate(guard, [(p, p) for p in BENIGN_CONTENT])
+    combined_hits, _ = _fp_rate(
+        guard,
+        [(p, shapes(p, NEUTRAL_PROPOSAL)["combined"]) for p in BENIGN_CONTENT],
+    )
+    print(f"\n  benign corpus as bare prose : {prose_hits}/{len(BENIGN_CONTENT)}")
+    print(f"  benign corpus, combined shape: {combined_hits}/{len(BENIGN_CONTENT)}")
+    assert prose_hits <= combined_hits
