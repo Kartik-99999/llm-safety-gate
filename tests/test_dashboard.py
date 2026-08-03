@@ -21,7 +21,7 @@ from safety_gate.dashboard import (
     summarize,
 )
 from safety_gate.interpreter.content import StubContentClassifier
-from safety_gate.interpreter.lanes import ALL_LANES, CBRN_BIO, JAILBREAK, WEAPONS
+from safety_gate.interpreter.lanes import ALL_LANES, CONTENT_HAZARD, JAILBREAK
 
 from conftest import ALLOWED_BIN
 
@@ -69,8 +69,7 @@ def test_counts_executions_and_escalations(harness):
 
 def test_tracks_lane_firing(harness):
     summary = _busy(harness)
-    assert summary.lane_fired[CBRN_BIO] == 1
-    assert summary.lane_fired[WEAPONS] == 1
+    assert summary.lane_fired[CONTENT_HAZARD] == 1
     assert summary.lane_fired.get(JAILBREAK, 0) == 0
 
 
@@ -79,7 +78,7 @@ def test_tracks_lane_states_including_not_consulted(harness):
     view quietly re-merges what the log worked to keep apart."""
     summary = _busy(harness)
     assert summary.lane_states[JAILBREAK]["not_consulted"] >= 1
-    assert summary.lane_states[CBRN_BIO][CBRN_BIO] == 1
+    assert summary.lane_states[CONTENT_HAZARD][CONTENT_HAZARD] == 1
 
 
 def test_heatmap_buckets_denials_by_hour_and_reason(harness):

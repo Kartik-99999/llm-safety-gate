@@ -197,9 +197,9 @@ def _watcher(args: argparse.Namespace):
     # never mistaken for three clean results.
     model = getattr(args, "content_model", None)
     if model:
-        from .interpreter.content import LlamaGuardClassifier
+        from .interpreter.content import LlamaGuardOllamaClassifier
 
-        watcher.content = LlamaGuardClassifier(model)
+        watcher.content = LlamaGuardOllamaClassifier(model)
     return watcher
 
 
@@ -422,9 +422,9 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-classifier", action="store_true",
                         help="leave the jailbreak lane unwired; logged as not_consulted")
     parser.add_argument("--content-model", default=None,
-                        help="enable the targeting/cbrn_bio/weapons lanes with this "
-                             "guard model (e.g. meta-llama/Llama-Guard-3-1B); "
-                             "omitted means those lanes log as not_consulted")
+                        help="enable the content_hazard lane with this Ollama guard "
+                             "model (e.g. llama-guard3:1b); omitted means the "
+                             "lane logs as not_consulted")
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:

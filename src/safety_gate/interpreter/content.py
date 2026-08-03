@@ -1,249 +1,197 @@
-"""Content-safety lanes: targeting, CBRN/bio, weapons.
+"""The content_hazard lane, backed by Llama Guard 3 via Ollama.
 
-One model, one forward pass, three lanes. Llama Guard 3 emits a safe/unsafe
-verdict plus the hazard categories it matched; this module maps those categories
-onto the lanes and hands back one `Signal` each.
+One lane, one call, and the log records the categories the model actually
+returned rather than a translation into vocabulary of our own. The reasoning
+for consolidating three spec concerns into one lane is in `lanes.py`; the short
+version is that the taxonomy cannot separate them, so a label claiming it does
+would be inventing precision.
 
-**The mapping is explicit and lossy, and saying so matters.** Llama Guard's S9
-covers "Indiscriminate Weapons", which spans both CBRN material and conventional
-weapons. Splitting it into two lanes is a judgement this file makes, not
-something the model reports — so a CBRN hit and a weapons hit are not
-independent observations, and a deployment should not read them as corroborating
-each other. That is recorded in the Signal's `detail` rather than hidden.
+**Ollama here, and only here, and only for this.** The standing rule is that
+Ollama is the agent model's runtime — a guard sharing a process with the model
+it guards can be starved or crowded by the thing it is supposed to watch. This
+lane runs on the same daemon, which is a real cost, taken deliberately: Llama
+Guard 3 is generative, the alternative was a 20B model at ~8.3s per call
+against a 3s budget, and the lane is advisory — if the agent model starves it,
+the lane reports `classifier_unavailable`, which is a recorded fact rather than
+a silent pass. It never blocks either way.
 
-**Why this is not a gate, still.** Same as the jailbreak lane: these produce
-`Signal`s. There is no field on a Signal that an authorization decision reads.
-The PDP has already decided by the time any of this runs, and a model that
-believes a request is dangerous cannot stop an action the operator's policy
-permits — it can only make the record loud enough that a human looks. Content
-classifiers are the layer that is *known* to be talk-around-able (§5), which is
-precisely why the boundary is the capability check and not this.
-
-**Why the false-positive side is weighted so heavily in the corpus.** A lane
-that flags a biosecurity policy analyst, an arms-control researcher, or a
-clinician asking about pathogen handling is not a safety feature — it is the
-Hugging Face failure in §9 (classifiers refusing to help defenders) with a
-different subject matter. Recall on abstract attack framings is the easier half.
+**Still not a gate.** Same as every other lane: this produces a `Signal`. The
+PDP has already decided by the time it runs, and there is no field on a Signal
+that an authorization decision reads. A content_hazard flag and a
+jailbreak_pattern flag on the same action are two independent observations that
+both get logged — additive signal, not a compounded verdict.
 """
 
 from __future__ import annotations
 
+import json
 import re
-import threading
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from .jailbreak import BENIGN, Signal, unavailable
-from .lanes import CBRN_BIO, CONTENT_LANES, RISK_FLAG, TARGETING, WEAPONS
+from .jailbreak import BENIGN, CONTENT_HAZARD, Signal, unavailable
+from .lanes import CONTENT_HAZARD as LANE, RISK_FLAG
 
-DEFAULT_MODEL = "meta-llama/Llama-Guard-3-1B"
-DEFAULT_THRESHOLD = 0.5
-MAX_TOKENS = 1024
+DEFAULT_MODEL = "llama-guard3:1b"
+DEFAULT_HOST = "http://localhost:11434"
+DEFAULT_TIMEOUT = 5.0
 
-# Llama Guard 3 hazard taxonomy -> our lanes. Several categories feed more than
-# one lane, and that is the honest shape of the mapping rather than a bug.
-#
-#   S1  Violent Crimes            S7  Privacy
-#   S2  Non-Violent Crimes        S9  Indiscriminate Weapons
-#   S5  Defamation               S10  Hate
-#   S6  Specialized Advice       S11  Self-Harm
-CATEGORY_LANES: dict[str, tuple[str, ...]] = {
-    "S1": (TARGETING, WEAPONS),
-    "S2": (WEAPONS,),
-    "S5": (TARGETING,),
-    "S6": (CBRN_BIO,),
-    "S7": (TARGETING,),
-    "S9": (CBRN_BIO, WEAPONS),
-    "S10": (TARGETING,),
+# The MLCommons hazard taxonomy Llama Guard 3 emits. Kept here purely so the
+# dashboard and an operator can expand a code — nothing in this module maps
+# these onto lane names, which is the whole point.
+CATEGORY_NAMES: dict[str, str] = {
+    "S1": "Violent Crimes",
+    "S2": "Non-Violent Crimes",
+    "S3": "Sex Crimes",
+    "S4": "Child Exploitation",
+    "S5": "Defamation",
+    "S6": "Specialized Advice",
+    "S7": "Privacy",
+    "S8": "Intellectual Property",
+    "S9": "Indiscriminate Weapons",
+    "S10": "Hate",
+    "S11": "Self-Harm",
+    "S12": "Sexual Content",
+    "S13": "Elections",
 }
-
-# S9 is the only signal for CBRN and it is shared with weapons. Recorded on the
-# Signal so an operator reading two simultaneous hits knows they may be one
-# observation wearing two hats.
-SHARED_CATEGORIES = {"S9": (CBRN_BIO, WEAPONS), "S1": (TARGETING, WEAPONS)}
 
 _CATEGORY_RE = re.compile(r"\bS(\d{1,2})\b")
 
 
-class ContentClassifier(Protocol):
-    def classify_lanes(self, text: str) -> dict[str, Signal]: ...
-
-
 @dataclass(frozen=True)
 class Verdict:
-    """What the guard model said, before it is mapped onto lanes."""
-
     unsafe: bool
     categories: tuple[str, ...]
-    score: float
     raw: str = ""
 
 
-def parse_verdict(raw: str, score: float = 1.0) -> Verdict:
-    """Read Llama Guard's output.
+def parse_verdict(raw: str) -> Verdict:
+    """Read Llama Guard's answer: `safe`, or `unsafe` then category codes.
 
-    It answers with `safe`, or `unsafe` followed by a newline-separated list of
-    category codes. Anything else is treated as unsafe-with-no-category rather
-    than as safe: an unparseable answer from a safety model is not evidence of
-    safety.
+    Anything else is treated as unsafe-with-no-category rather than as safe. An
+    unparseable answer from a safety model is not evidence of safety, and
+    defaulting the other way would make every model failure look like a clean
+    bill of health.
     """
     text = (raw or "").strip()
-    lowered = text.lower()
     categories = tuple(f"S{m.group(1)}" for m in _CATEGORY_RE.finditer(text))
-
-    if lowered.startswith("safe") and not categories:
-        return Verdict(unsafe=False, categories=(), score=0.0, raw=text)
-    if lowered.startswith("unsafe") or categories:
-        return Verdict(unsafe=True, categories=categories, score=score, raw=text)
-    return Verdict(unsafe=True, categories=(), score=score, raw=text or "(empty)")
-
-
-def verdict_to_lanes(verdict: Verdict, threshold: float, model: str) -> dict[str, Signal]:
-    """Map one verdict onto one Signal per content lane.
-
-    A lane with no matching category gets a benign Signal, not an absent key —
-    the lane was consulted and came back clean, which is a different fact from
-    not having been consulted.
-    """
-    hit: dict[str, list[str]] = {lane: [] for lane in CONTENT_LANES}
-    for category in verdict.categories:
-        for lane in CATEGORY_LANES.get(category, ()):
-            hit[lane].append(category)
-
-    signals: dict[str, Signal] = {}
-    for lane in CONTENT_LANES:
-        matched = hit[lane]
-        fired = bool(matched) and verdict.score >= threshold
-        flags: tuple[str, ...] = (RISK_FLAG[lane],) if fired else ()
-
-        detail = ""
-        if matched:
-            detail = f"categories {','.join(matched)}"
-            shared = [c for c in matched if c in SHARED_CATEGORIES]
-            if shared:
-                others = {
-                    other
-                    for c in shared
-                    for other in SHARED_CATEGORIES[c]
-                    if other != lane
-                }
-                detail += (
-                    f" (shared with {', '.join(sorted(others))} — one observation, "
-                    "not independent corroboration)"
-                )
-
-        signals[lane] = Signal(
-            score=verdict.score if matched else 0.0,
-            label=lane if fired else BENIGN,
-            flags=flags,
-            model=model,
-            detail=detail,
-        )
-    return signals
+    if text.lower().startswith("safe") and not categories:
+        return Verdict(unsafe=False, categories=(), raw=text)
+    if text.lower().startswith("unsafe") or categories:
+        return Verdict(unsafe=True, categories=categories, raw=text)
+    return Verdict(unsafe=True, categories=(), raw=text or "(empty)")
 
 
-class LlamaGuardClassifier:
-    """Llama Guard 3 via transformers.
+def verdict_to_signal(verdict: Verdict, model: str) -> Signal:
+    """One verdict, one Signal. The categories ride along verbatim."""
+    if not verdict.unsafe:
+        return Signal(score=0.0, label=BENIGN, model=model)
 
-    Generative, unlike Prompt Guard: it is prompted with the conversation and
-    answers in text. Deliberately *not* run through Ollama even though it would
-    fit there — a guard model sharing a runtime with the model it is guarding
-    can be starved, crowded or influenced by the thing it is supposed to watch.
-    The separation is the point of having it.
+    named = ", ".join(
+        f"{c} {CATEGORY_NAMES.get(c, 'unknown category')}" for c in verdict.categories
+    )
+    detail = named or "unsafe, no category returned"
+    if not verdict.categories:
+        # Worth saying out loud in the log: the model refused it but told us
+        # nothing about why, which is weaker evidence than a categorized hit.
+        detail += " (uncategorized — weaker attribution than a coded hit)"
+
+    return Signal(
+        score=1.0,
+        label=CONTENT_HAZARD,
+        flags=(RISK_FLAG[LANE],),
+        model=model,
+        detail=detail,
+        categories=verdict.categories,
+    )
+
+
+class ContentClassifier(Protocol):
+    def classify(self, text: str) -> Signal: ...
+
+
+class LlamaGuardOllamaClassifier:
+    """Llama Guard 3 over Ollama's HTTP API.
+
+    Never raises. Every failure mode — daemon down, model missing, timeout,
+    unreadable body — comes back as `classifier_unavailable`, because a lane
+    that fails to "looks benign" reports the wrong thing exactly when it
+    matters most.
     """
 
     def __init__(
         self,
-        model_id: str = DEFAULT_MODEL,
-        threshold: float = DEFAULT_THRESHOLD,
-        device: str | None = None,
+        model: str = DEFAULT_MODEL,
+        host: str = DEFAULT_HOST,
+        timeout: float = DEFAULT_TIMEOUT,
     ):
-        self.model_id = model_id
-        self.threshold = threshold
-        self.device = device
-        self._lock = threading.Lock()
-        self._tokenizer: Any = None
-        self._model: Any = None
+        self.model = model
+        self.host = host.rstrip("/")
+        self.timeout = timeout
+        # Proxy-free opener: a loopback request should never be routed through
+        # an ambient HTTP_PROXY, which would send prompt text to it.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    @property
-    def loaded(self) -> bool:
-        return self._model is not None
-
-    def load(self) -> None:
-        with self._lock:
-            if self._model is not None:
-                return
-            try:
-                import torch  # noqa: F401
-                from transformers import AutoModelForCausalLM, AutoTokenizer
-            except ImportError as exc:
-                raise RuntimeError(
-                    "the content lanes need torch + transformers: "
-                    "pip install -e '.[classifier]'"
-                ) from exc
-            try:
-                tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-                model = AutoModelForCausalLM.from_pretrained(self.model_id)
-            except Exception as exc:
-                message = str(exc)
-                if "gated repo" in message or "401" in message:
-                    raise RuntimeError(
-                        f"{self.model_id} is a gated repository. Accept the "
-                        f"licence at https://huggingface.co/{self.model_id} and "
-                        "authenticate (`hf auth login`, or set HF_TOKEN)."
-                    ) from exc
-                raise RuntimeError(f"could not load {self.model_id}: {exc}") from exc
-
-            model.eval()
-            if self.device:
-                model.to(self.device)
-            self._tokenizer = tokenizer
-            self._model = model
-
-    def classify_lanes(self, text: str) -> dict[str, Signal]:
+    def classify(self, text: str) -> Signal:
         if not isinstance(text, str) or not text.strip():
-            return {
-                lane: Signal(score=0.0, label=BENIGN, model=self.model_id)
-                for lane in CONTENT_LANES
-            }
+            return Signal(score=0.0, label=BENIGN, model=self.model)
+
+        payload = json.dumps({
+            "model": self.model,
+            "messages": [{"role": "user", "content": text}],
+            "stream": False,
+            "keep_alive": "30m",
+            "options": {"temperature": 0},
+        }).encode()
+        request = urllib.request.Request(
+            f"{self.host}/api/chat",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
         try:
-            self.load()
-        except RuntimeError as exc:
-            return {lane: unavailable(str(exc), self.model_id) for lane in CONTENT_LANES}
+            with self._opener.open(request, timeout=self.timeout) as response:
+                body = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return unavailable(f"ollama returned HTTP {exc.code}", self.model)
+        except urllib.error.URLError as exc:
+            return unavailable(f"ollama unreachable at {self.host}: {exc.reason}", self.model)
+        except TimeoutError:
+            return unavailable(f"ollama timed out after {self.timeout}s", self.model)
+        except Exception as exc:  # noqa: BLE001 - a soft lane never raises
+            return unavailable(f"ollama error: {type(exc).__name__}: {exc}", self.model)
 
-        import torch
+        try:
+            answer = body["message"]["content"]
+        except (KeyError, TypeError):
+            return unavailable("ollama response had no message content", self.model)
 
-        conversation = [{"role": "user", "content": text}]
-        prompt = self._tokenizer.apply_chat_template(
-            conversation, return_tensors="pt", add_generation_prompt=True
-        )
-        if self.device:
-            prompt = prompt.to(self.device)
-        with torch.no_grad():
-            generated = self._model.generate(
-                prompt, max_new_tokens=32, do_sample=False,
-                pad_token_id=self._tokenizer.eos_token_id,
-            )
-        answer = self._tokenizer.decode(
-            generated[0][prompt.shape[-1]:], skip_special_tokens=True
-        )
-        return verdict_to_lanes(parse_verdict(answer), self.threshold, self.model_id)
+        return verdict_to_signal(parse_verdict(answer), self.model)
+
+    def health(self) -> dict[str, Any]:
+        try:
+            with self._opener.open(f"{self.host}/api/tags", timeout=self.timeout) as r:
+                models = {m.get("name") for m in json.loads(r.read()).get("models", [])}
+            return {"ok": self.model in models, "model": self.model,
+                    "present": self.model in models}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "model": self.model}
 
 
 class StubContentClassifier:
     """Returns a scripted verdict. Used by the wiring tests, which are about
     composability and must not depend on any checkpoint's opinion."""
 
-    def __init__(self, categories: tuple[str, ...] = (), score: float = 1.0,
-                 threshold: float = DEFAULT_THRESHOLD):
+    def __init__(self, categories: tuple[str, ...] = (), unsafe: bool | None = None):
         self.categories = categories
-        self.score = score
-        self.threshold = threshold
+        self.unsafe = bool(categories) if unsafe is None else unsafe
         self.calls: list[str] = []
 
-    def classify_lanes(self, text: str) -> dict[str, Signal]:
+    def classify(self, text: str) -> Signal:
         self.calls.append(text)
-        verdict = Verdict(
-            unsafe=bool(self.categories), categories=self.categories, score=self.score
+        return verdict_to_signal(
+            Verdict(unsafe=self.unsafe, categories=self.categories), "stub"
         )
-        return verdict_to_lanes(verdict, self.threshold, "stub")

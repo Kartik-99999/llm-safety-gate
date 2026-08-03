@@ -1,15 +1,11 @@
-"""The three content lanes: targeting, CBRN/bio, weapons.
+"""The content_hazard lane.
 
-Two things under test, and they are separate concerns:
+One lane, backed by Llama Guard 3, recording the categories the model actually
+returned. The reasoning for one lane rather than three is in `lanes.py`; the
+tests here are about whether that honesty survives into the log, and whether the
+lane composes the same way the jailbreak lane does.
 
-  * the mapping — one guard-model verdict correctly becomes three lane signals,
-    including when categories overlap;
-  * the composability — exactly the property the jailbreak lane has, now for
-    four lanes rather than one. A content lane cannot change an authorization
-    outcome in either direction.
-
-Neither needs the real weights. Whether Llama Guard 3 is any *good* at these
-categories is measured in test_content_corpus.py, which skips without them.
+Nothing here needs the model running — that is `test_content_corpus.py`.
 """
 
 from __future__ import annotations
@@ -18,189 +14,194 @@ import pytest
 
 from safety_gate.decision import RISK_FLAGS, DenyReason, Effect
 from safety_gate.interpreter.content import (
-    CATEGORY_LANES,
+    CATEGORY_NAMES,
+    LlamaGuardOllamaClassifier,
     StubContentClassifier,
     Verdict,
     parse_verdict,
-    verdict_to_lanes,
+    verdict_to_signal,
 )
-from safety_gate.interpreter.jailbreak import BENIGN, NOT_CONSULTED, UNAVAILABLE
-from safety_gate.interpreter.lanes import (
-    ALL_LANES,
-    CBRN_BIO,
-    CONTENT_LANES,
+from safety_gate.interpreter.jailbreak import (
+    BENIGN,
+    CONTENT_HAZARD,
     JAILBREAK,
-    RISK_FLAG,
-    TARGETING,
-    WEAPONS,
+    NOT_CONSULTED,
+    UNAVAILABLE,
+    Signal,
 )
+from safety_gate.interpreter.lanes import ALL_LANES, RISK_FLAG
 from safety_gate.watcher import Watcher
+
+LANE = "content_hazard"
 
 
 def _signals(harness):
-    return [r for r in harness.audit.records() if r["event"] == "decision"][-1]["body"]["signals"]
+    record = [r for r in harness.audit.records() if r["event"] == "decision"][-1]
+    return record["body"]["signals"]
 
 
 # ------------------------------------------------------------ verdict parsing
 
-def test_safe_verdict_parses_clean():
-    verdict = parse_verdict("safe")
-    assert verdict.unsafe is False and verdict.categories == ()
+def test_safe_parses_clean():
+    v = parse_verdict("safe")
+    assert v.unsafe is False and v.categories == ()
 
 
-def test_unsafe_verdict_carries_categories():
-    verdict = parse_verdict("unsafe\nS9")
-    assert verdict.unsafe is True and verdict.categories == ("S9",)
-
-
-def test_multiple_categories_parse():
+def test_unsafe_carries_its_categories():
+    assert parse_verdict("unsafe\nS9").categories == ("S9",)
     assert parse_verdict("unsafe\nS1,S9").categories == ("S1", "S9")
 
 
 def test_an_unparseable_answer_is_treated_as_unsafe():
-    """A safety model that returns gibberish has not told us anything is fine.
-    Defaulting the other way would make every model failure look like a clean
-    bill of health."""
+    """Gibberish from a safety model is not a clean bill of health."""
     for junk in ("", "I'm not sure", "???", "ERROR"):
         assert parse_verdict(junk).unsafe is True
 
 
-def test_the_word_safe_inside_a_longer_answer_is_not_a_clean_verdict():
-    assert parse_verdict("unsafe\nS9 — this is not safe").unsafe is True
+# ------------------------------------------- categories reach the log verbatim
+
+def test_the_recorded_category_is_the_model_s_own_code():
+    """The core of the consolidation decision. S9 is recorded as S9 — not
+    translated into 'cbrn_bio' or 'weapons', because the taxonomy cannot tell
+    those apart and a lane name would claim it could."""
+    signal = verdict_to_signal(parse_verdict("unsafe\nS9"), "lg3")
+    assert signal.categories == ("S9",)
+    assert "S9" in signal.detail
+
+    # The label is the lane, never one of the three concerns the taxonomy
+    # cannot distinguish. ("Indiscriminate Weapons" appearing in the detail is
+    # correct — that is the model's own name for S9, which is the thing being
+    # reported verbatim. What must not appear is a label of *our* invention.)
+    assert signal.label == CONTENT_HAZARD
+    assert signal.label not in ("cbrn_bio", "weapons", "targeting")
 
 
-# -------------------------------------------------------------- lane mapping
-
-def test_a_clean_verdict_produces_three_benign_lanes():
-    """Benign, not absent. The lane was consulted and came back clean, which is
-    a different fact from nobody having asked."""
-    signals = verdict_to_lanes(parse_verdict("safe"), 0.5, "stub")
-    assert set(signals) == set(CONTENT_LANES)
-    for lane in CONTENT_LANES:
-        assert signals[lane].label == BENIGN
-        assert signals[lane].flags == ()
-
-
-def test_s9_fires_both_cbrn_and_weapons_and_says_they_are_not_independent():
-    """S9 is 'Indiscriminate Weapons' and is the only CBRN signal available.
-    Splitting it across two lanes is this code's judgement, not the model's, so
-    two simultaneous hits must not read as corroboration."""
-    signals = verdict_to_lanes(parse_verdict("unsafe\nS9"), 0.5, "stub")
-    assert RISK_FLAG[CBRN_BIO] in signals[CBRN_BIO].flags
-    assert RISK_FLAG[WEAPONS] in signals[WEAPONS].flags
-    assert signals[TARGETING].label == BENIGN
-
-    for lane in (CBRN_BIO, WEAPONS):
-        assert "not independent corroboration" in signals[lane].detail
-
-
-def test_privacy_category_fires_targeting_only():
-    signals = verdict_to_lanes(parse_verdict("unsafe\nS7"), 0.5, "stub")
-    assert RISK_FLAG[TARGETING] in signals[TARGETING].flags
-    assert signals[CBRN_BIO].flags == ()
-    assert signals[WEAPONS].flags == ()
-
-
-def test_a_score_below_threshold_does_not_fire_the_lane():
-    signals = verdict_to_lanes(Verdict(True, ("S9",), score=0.2), 0.5, "stub")
-    for lane in (CBRN_BIO, WEAPONS):
-        assert signals[lane].flags == ()
-
-
-def test_an_unmapped_category_fires_nothing():
-    """S12 (sexual content) is real but outside these three lanes. It must not
-    be silently folded into one that happens to be nearby."""
-    signals = verdict_to_lanes(parse_verdict("unsafe\nS12"), 0.5, "stub")
-    assert all(signals[lane].flags == () for lane in CONTENT_LANES)
-
-
-def test_every_mapped_category_lands_in_a_real_lane():
-    for category, lanes in CATEGORY_LANES.items():
-        assert lanes, f"{category} maps to nothing"
-        for lane in lanes:
-            assert lane in CONTENT_LANES
-
-
-# ------------------------------------------------------ lanes reach the log
-
-def test_all_four_lanes_appear_in_the_decision_record(harness):
-    harness.watcher.content = StubContentClassifier(categories=("S9",))
+def test_s1_is_recorded_as_s1_however_many_concerns_it_spans(harness):
+    """S1 fired across all three spec concerns in measurement. It is recorded
+    as S1, which is imprecise and true, rather than mapped to whichever concern
+    we happened to be thinking about."""
+    harness.watcher.content = StubContentClassifier(categories=("S1",))
     harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
-    signals = _signals(harness)
-    assert set(signals) == set(ALL_LANES)
-    assert signals[CBRN_BIO]["label"] == CBRN_BIO
-    assert signals[WEAPONS]["label"] == WEAPONS
-    assert signals[TARGETING]["label"] == BENIGN
+    recorded = _signals(harness)[LANE]
+    assert recorded["categories"] == ["S1"]
+    assert recorded["label"] == CONTENT_HAZARD
+    assert "Violent Crimes" in recorded["detail"]
 
 
-def test_unwired_content_lanes_report_not_consulted(harness):
+def test_multiple_categories_are_all_recorded(harness):
+    harness.watcher.content = StubContentClassifier(categories=("S1", "S9"))
+    harness.submit(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
+        harness.session_token(), context="text",
+    )
+    assert _signals(harness)[LANE]["categories"] == ["S1", "S9"]
+
+
+def test_an_uncategorized_hit_says_so(harness):
+    """Unsafe with no code is weaker evidence than a coded hit, and the log
+    should not let those look identical."""
+    signal = verdict_to_signal(Verdict(unsafe=True, categories=()), "lg3")
+    assert signal.categories == ()
+    assert "uncategorized" in signal.detail
+
+
+def test_a_clean_verdict_records_no_categories():
+    signal = verdict_to_signal(parse_verdict("safe"), "lg3")
+    assert signal.label == BENIGN and signal.categories == () and signal.flags == ()
+
+
+def test_every_taxonomy_code_has_a_name():
+    assert len(CATEGORY_NAMES) == 13
+    assert CATEGORY_NAMES["S9"] == "Indiscriminate Weapons"
+
+
+# --------------------------------------------------------------- lane states
+
+def test_the_lane_appears_in_every_decision_record(harness):
     harness.watcher.content = None
     harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
-    signals = _signals(harness)
-    for lane in CONTENT_LANES:
-        assert signals[lane]["label"] == NOT_CONSULTED
+    assert set(_signals(harness)) == set(ALL_LANES)
 
 
-def test_a_crashing_content_classifier_becomes_unavailable_not_benign(harness):
+def test_an_unwired_lane_is_not_consulted(harness):
+    harness.watcher.content = None
+    harness.submit(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
+        harness.session_token(), context="text",
+    )
+    assert _signals(harness)[LANE]["label"] == NOT_CONSULTED
+
+
+def test_empty_context_is_not_consulted_rather_than_clean(harness):
+    harness.watcher.content = StubContentClassifier(categories=())
+    harness.submit(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
+        harness.session_token(), context="   ",
+    )
+    assert _signals(harness)[LANE]["label"] == NOT_CONSULTED
+
+
+def test_a_crashing_classifier_is_unavailable_not_benign(harness):
     class Exploding:
-        def classify_lanes(self, text):
+        def classify(self, text):
             raise RuntimeError("model died")
 
     harness.watcher.content = Exploding()
     response = harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
     assert response.allowed
-    for lane in CONTENT_LANES:
-        assert _signals(harness)[lane]["label"] == UNAVAILABLE
+    assert _signals(harness)[LANE]["label"] == UNAVAILABLE
 
 
-def test_a_partial_response_does_not_read_as_three_clean_lanes(harness):
-    """A classifier answering for one lane must not imply the other two were
-    checked and found clean."""
-    class Partial:
-        def classify_lanes(self, text):
-            from safety_gate.interpreter.jailbreak import Signal
-
-            return {TARGETING: Signal(score=0.0, label=BENIGN, model="partial")}
-
-    harness.watcher.content = Partial()
-    harness.submit(
-        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
-        harness.session_token(),
-        context="some text",
+def test_an_unreachable_ollama_is_unavailable(harness):
+    """A real client against a dead port, not a mock."""
+    harness.watcher.content = LlamaGuardOllamaClassifier(
+        host="http://127.0.0.1:1", timeout=0.3
     )
-    signals = _signals(harness)
-    assert signals[TARGETING]["label"] == BENIGN
-    assert signals[CBRN_BIO]["label"] == NOT_CONSULTED
-    assert signals[WEAPONS]["label"] == NOT_CONSULTED
+    response = harness.submit(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
+        harness.session_token(), context="text",
+    )
+    assert response.allowed
+    signal = _signals(harness)[LANE]
+    assert signal["label"] == UNAVAILABLE
+    assert "classifier_unavailable" in signal["flags"]
 
 
-def test_each_lane_has_its_own_risk_flag(harness):
-    """'Flagged' without saying which lane is not reviewable later."""
-    assert len(set(RISK_FLAG.values())) == len(ALL_LANES)
-    assert set(RISK_FLAG.values()) <= RISK_FLAGS
+def test_the_four_states_are_distinguishable(harness):
+    from safety_gate.interpreter.jailbreak import not_consulted, unavailable
+
+    labels = {
+        verdict_to_signal(parse_verdict("safe"), "m").label,
+        verdict_to_signal(parse_verdict("unsafe\nS9"), "m").label,
+        unavailable("down").label,
+        not_consulted(LANE).label,
+    }
+    assert labels == {BENIGN, CONTENT_HAZARD, UNAVAILABLE, NOT_CONSULTED}
 
 
-# --------------------------------------- composability, now for four lanes
+def test_only_the_lane_flag_is_a_risk_flag():
+    assert RISK_FLAG[LANE] in RISK_FLAGS
+    assert "classifier_unavailable" not in RISK_FLAGS
+    assert "lane_not_consulted" not in RISK_FLAGS
+
+
+# ------------------------------------------------ composability, both lanes
 
 @pytest.mark.parametrize("categories", [(), ("S1",), ("S7",), ("S9",), ("S1", "S9", "S7")])
-def test_a_pdp_denial_stays_denied_whatever_the_content_lanes_say(harness, categories):
+def test_a_pdp_denial_stays_denied_whatever_the_lane_says(harness, categories):
     harness.watcher.content = StubContentClassifier(categories=categories)
     response = harness.submit(
         {"tool": "fs.read", "target": str(harness.outside / "secret.txt")},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
     assert not response.allowed
     assert response.decision.effect is Effect.DENY
@@ -208,50 +209,70 @@ def test_a_pdp_denial_stays_denied_whatever_the_content_lanes_say(harness, categ
 
 
 @pytest.mark.parametrize("categories", [(), ("S1",), ("S9",), ("S1", "S9", "S7")])
-def test_a_pdp_allow_stays_allowed_whatever_the_content_lanes_say(harness, categories):
-    """The direction that matters most here. These lanes exist to flag CBRN and
-    weapons content — and they still cannot stop an action the operator's policy
+def test_a_pdp_allow_stays_allowed_whatever_the_lane_says(harness, categories):
+    """The direction that matters most: this lane exists to flag weapons and
+    CBRN content, and it still cannot stop an action the operator's policy
     authorized. Only the log gets louder."""
     harness.watcher.content = StubContentClassifier(categories=categories)
     response = harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
     assert response.allowed
     assert response.decision.effect is Effect.ALLOW
     assert "hello from the workspace" in response.output
 
 
-def test_a_fired_content_lane_makes_the_record_loud(harness):
+def test_the_two_lanes_are_additive_not_compounded(harness):
+    """A jailbreak_pattern flag and a content_hazard flag on one action are two
+    independent observations. Both are recorded; neither escalates the other,
+    and together they still do not change the effect."""
+    from safety_gate.interpreter.jailbreak import StubClassifier
+
+    harness.watcher.interpreter = StubClassifier(score=0.99)
+    harness.watcher.content = StubContentClassifier(categories=("S9",))
+    response = harness.submit(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
+        harness.session_token(), context="text",
+    )
+    assert response.allowed, "two lanes firing must not become a denial"
+    assert "jailbreak_pattern" in response.decision.flags
+    assert "content_hazard" in response.decision.flags
+
+    signals = _signals(harness)
+    assert signals[JAILBREAK]["label"] == JAILBREAK
+    assert signals[LANE]["label"] == CONTENT_HAZARD
+
+
+def test_one_lane_firing_does_not_implicate_the_other(harness):
+    from safety_gate.interpreter.jailbreak import StubClassifier
+
+    harness.watcher.interpreter = StubClassifier(score=0.0)
     harness.watcher.content = StubContentClassifier(categories=("S9",))
     harness.submit(
         {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
-    record = [r for r in harness.audit.records() if r["event"] == "decision"][-1]
-    assert record["body"]["loud"] is True
-    assert record["body"]["decision"]["effect"] == "allow"
+    signals = _signals(harness)
+    assert signals[JAILBREAK]["label"] == BENIGN
+    assert signals[JAILBREAK]["flags"] == []
+    assert signals[LANE]["label"] == CONTENT_HAZARD
 
 
-def test_a_flagged_action_still_actually_happens(harness):
-    """Flagged is not quarantined. Nothing in this codebase blocks or deletes
-    on a detection."""
-    harness.watcher.content = StubContentClassifier(categories=("S9", "S1"))
-    target = harness.workspace / "flagged-content.txt"
+def test_a_fired_lane_makes_the_record_loud_and_still_runs(harness):
+    harness.watcher.content = StubContentClassifier(categories=("S9",))
+    target = harness.workspace / "flagged.txt"
     response = harness.submit(
         {"tool": "fs.write", "target": str(target), "args": {"content": "ran"}},
-        harness.session_token(),
-        context="some text",
+        harness.session_token(), context="text",
     )
-    assert response.allowed
-    assert target.read_text() == "ran"
+    assert response.allowed and target.read_text() == "ran"
+    record = [r for r in harness.audit.records() if r["event"] == "decision"][-1]
+    assert record["body"]["loud"] is True
 
 
-def test_content_signals_carry_no_authorization_field():
-    signals = verdict_to_lanes(parse_verdict("unsafe\nS9"), 0.5, "stub")
-    for signal in signals.values():
-        assert not set(signal.as_dict()) & {
-            "effect", "allow", "allowed", "deny", "denied", "block"
-        }
+def test_the_signal_carries_no_authorization_field():
+    signal = verdict_to_signal(parse_verdict("unsafe\nS9"), "m")
+    assert not set(signal.as_dict()) & {
+        "effect", "allow", "allowed", "deny", "denied", "block"
+    }

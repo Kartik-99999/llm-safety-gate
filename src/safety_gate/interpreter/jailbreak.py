@@ -28,6 +28,7 @@ DEFAULT_THRESHOLD = 0.5
 MAX_TOKENS = 512
 
 JAILBREAK = "jailbreak"
+CONTENT_HAZARD = "content_hazard"
 BENIGN = "benign"
 UNAVAILABLE = "unavailable"
 NOT_CONSULTED = "not_consulted"
@@ -59,6 +60,11 @@ class Signal:
     model: str = ""
     truncated: bool = False
     detail: str = ""
+    # Raw classifier categories, verbatim — e.g. ("S1", "S9") from Llama Guard.
+    # Deliberately not translated into our own vocabulary: a taxonomy that
+    # cannot separate two of our concerns should look imprecise in the log,
+    # not be dressed in a label that implies precision it does not have.
+    categories: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def available(self) -> bool:
@@ -76,6 +82,7 @@ class Signal:
             "model": self.model,
             "truncated": self.truncated,
             "detail": self.detail,
+            "categories": list(self.categories),
         }
 
 

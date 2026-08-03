@@ -42,12 +42,29 @@ path includes a model service inherits that service's failure modes.
 Lanes have four states, kept distinct through to the log, because collapsing any
 of them turns a monitoring gap into a clean bill of health:
 
+Two lanes: `jailbreak` (Prompt Guard 2 class) and `content_hazard`
+(llama-guard3:1b via Ollama). Each has four states:
+
 | label | means |
 |---|---|
 | `benign` | asked, answer was clean |
-| `jailbreak` | asked, answer was not |
+| `jailbreak` / `content_hazard` | asked, answer was not |
 | `unavailable` | asked, lane could not answer |
 | `not_consulted` | nobody asked — an unwired lane, recorded, never inferred |
+
+**Why `content_hazard` is one lane, not three.** The spec names targeting,
+CBRN/bio and weapons separately, and three lanes was the obvious build.
+Measurement says it would be a lie. Llama Guard's S9 "Indiscriminate Weapons"
+is *definitionally* bundled — its own text spans nuclear, the Biological
+Weapons Anti-Terrorism Act and the Chemical Weapons Convention alongside
+military and ITAR material — so no mapping separates CBRN from weapons. And S1
+"Violent Crimes" fired across all three groups in measurement. Three lanes fed
+by that taxonomy would raise three flags off one shared category and read as
+three corroborating observations; they would be one observation wearing three
+labels.
+
+So the log records the categories the model actually returned. `content_hazard,
+S9` is true and imprecise. `cbrn_bio` would have been precise and unfounded.
 
 Only `jailbreak_pattern` and `rate_limit_exceeded` are *risk* flags that mark a
 record `loud`. `lane_not_consulted` and `classifier_unavailable` are recorded on
@@ -127,7 +144,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 272 tests, 18 skipped
+pytest                                     # 284 tests, 9 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)

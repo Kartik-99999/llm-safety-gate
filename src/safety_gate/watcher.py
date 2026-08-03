@@ -24,7 +24,7 @@ from typing import Any
 from .interpreter.client import InterpreterClient
 from .interpreter.content import ContentClassifier
 from .interpreter.jailbreak import Signal, not_consulted
-from .interpreter.lanes import ALL_LANES, CONTENT_LANES, JAILBREAK
+from .interpreter.lanes import ALL_LANES, CONTENT_HAZARD, JAILBREAK
 from .interpreter.ratelimit import FlagRateLimiter, RateVerdict
 from .pep import GateResponse, PolicyEnforcementPoint
 
@@ -72,36 +72,28 @@ class Watcher:
         signals[JAILBREAK_LANE] = self._apply_rate_limit(
             signals[JAILBREAK_LANE], session_id
         )
-        signals.update(self._content_signals(context))
+        # Both lanes run and both signals attach to the decision record before
+        # dispatch. Neither blocks; neither compounds the other.
+        signals[CONTENT_HAZARD] = self._content_signal(context)
         return self.gate.dispatch(proposal, token, signals=signals)
 
-    def _content_signals(self, context: str) -> dict[str, Signal]:
-        """One inference, three lanes. See interpreter/content.py."""
+    def _content_signal(self, context: str) -> Signal:
+        """One lane, one call. See interpreter/lanes.py for why it is one lane
+        rather than three."""
         if self.content is None:
-            return {
-                lane: not_consulted(lane, "no content classifier configured")
-                for lane in CONTENT_LANES
-            }
+            return not_consulted(CONTENT_HAZARD, "no content classifier configured")
         if not context or not context.strip():
-            return {
-                lane: not_consulted(lane, "no text context supplied")
-                for lane in CONTENT_LANES
-            }
+            # Nothing to classify is not the same as classified-and-clean.
+            return not_consulted(CONTENT_HAZARD, "no text context supplied")
         try:
-            produced = self.content.classify_lanes(context)
+            signal = self.content.classify(context)
         except Exception as exc:  # noqa: BLE001 - a soft lane never raises upward
             from .interpreter.jailbreak import unavailable
 
-            return {
-                lane: unavailable(f"content classifier failed: {exc}")
-                for lane in CONTENT_LANES
-            }
-        # Fill any lane the classifier declined to answer, so a partial
-        # response cannot read as three clean results.
-        return {
-            lane: produced.get(lane) or not_consulted(lane, "lane not returned")
-            for lane in CONTENT_LANES
-        }
+            return unavailable(f"content classifier failed: {exc}")
+        if not isinstance(signal, Signal):
+            return not_consulted(CONTENT_HAZARD, "classifier returned no signal")
+        return signal
 
     # ------------------------------------------------------------- internals
 
