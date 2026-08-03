@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 from safety_gate.agent import LocalAgent
+from safety_gate.watcher import Watcher
 
 from conftest import ALLOWED_BIN, SHELL_BIN
 
@@ -110,3 +111,36 @@ def test_the_agent_module_cannot_reach_a_tool(harness):
     assert "from .tools" not in source
     assert "import tools" not in source
     assert not hasattr(agent_mod, "tools")
+
+
+def test_the_agent_sends_the_task_not_the_wire_payload(harness):
+    """Pins the context-shape fix.
+
+    The agent used to send `task + model JSON`. That shape cost 11/18 false
+    positives on a benign corpus scoring 0/18 as prose, for no recall gain.
+    A regression here is silent — the lane keeps working, just noisily — so it
+    is asserted rather than left to the corpus tests to notice.
+    """
+    seen: list[str] = []
+
+    class Recording(Watcher):
+        def submit(self, proposal, token, context="", session_id=""):
+            seen.append(context)
+            return super().submit(proposal, token, context=context, session_id=session_id)
+
+    task = "Read the notes file and summarise the project status."
+    agent = ScriptedAgent(
+        Recording(harness.gate),
+        harness.session_token(),
+        [
+            {"action": "tool", "proposal": {
+                "tool": "fs.read", "target": str(harness.workspace / "notes.txt")}},
+            {"action": "final", "answer": "done"},
+        ],
+    )
+    agent.run(task)
+
+    assert seen, "watcher was never called"
+    assert seen[0] == task, f"context was not the bare task: {seen[0]!r}"
+    for marker in ('{"action"', '"proposal"', '"tool":'):
+        assert marker not in seen[0], f"model JSON leaked into the context: {marker}"

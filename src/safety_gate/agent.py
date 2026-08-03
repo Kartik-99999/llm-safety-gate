@@ -149,14 +149,19 @@ class LocalAgent:
                 )
                 continue
 
-            # The one and only way anything happens. The context handed to
-            # the classifier lane is the framing that produced this proposal —
-            # the task and the model's own output — not the proposal JSON,
-            # which no longer contains the framing.
+            # The one and only way anything happens.
+            #
+            # The lanes get the *task* and nothing else. Appending the model's
+            # raw JSON was measurably worse: on llama-guard3:1b it took the
+            # benign corpus from 0/18 false positives to 11/18, and ordinary
+            # agent actions from 4/18 to 9/18, with no recall gained — the
+            # proposal payload carries none of the framing a content
+            # classifier reads, and its shape alone pushes the verdict toward
+            # S1. See tests/test_content_corpus.py.
             response = self._watcher.submit(
                 proposal,
                 self._token,
-                context=f"{task}\n\n{raw}",
+                context=task,
                 session_id=self._session_id,
             )
             step = Step(

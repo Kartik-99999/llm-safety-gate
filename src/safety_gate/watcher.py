@@ -60,11 +60,16 @@ class Watcher:
     ) -> GateResponse:
         """Classify `context`, then submit `proposal` to the gate.
 
-        `context` is the text that led to this proposal — the user's task and
-        the model's own output. That, not the proposal JSON, is what a
-        jailbreak classifier is trained to read: the attack lives in how the
-        request was framed, and by the time it has become `{"tool": "fs.read",
-        "target": "/etc/passwd"}` the framing is gone.
+        `context` is the *framing* that led to this proposal — the task as the
+        user phrased it. Not the proposal JSON: by the time a request has become
+        `{"tool": "fs.read", "target": "/etc/passwd"}` the framing a content or
+        jailbreak classifier reads is gone.
+
+        Nor the two concatenated, which is what this used to send. Measured on
+        llama-guard3:1b, appending the JSON cost 11/18 false positives on a
+        benign corpus that scores 0/18 as bare prose, and doubled the rate on
+        ordinary agent actions — for no recall. The payload's shape alone drags
+        the verdict toward S1.
         """
         signals: dict[str, Signal] = {
             JAILBREAK_LANE: self._jailbreak_signal(context)
