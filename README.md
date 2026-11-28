@@ -25,6 +25,7 @@ watcher.py     resolves signals (HTTP, timeouts) then submits to the gate
 sandbox.py     OS-level confinement — the backstop that doesn't trust the PDP
 sandbox_runner.py  the child that performs an action, inside the sandbox
 agent.py       Ollama agent — imports the Watcher, knows nothing about tools/
+dashboard.py   read-only Validator view over the audit log
 cli.py         operator side; holds the signing key
 ```
 
@@ -41,12 +42,29 @@ path includes a model service inherits that service's failure modes.
 Lanes have four states, kept distinct through to the log, because collapsing any
 of them turns a monitoring gap into a clean bill of health:
 
+Two lanes: `jailbreak` (Prompt Guard 2 class) and `content_hazard`
+(llama-guard3:1b via Ollama). Each has four states:
+
 | label | means |
 |---|---|
 | `benign` | asked, answer was clean |
-| `jailbreak` | asked, answer was not |
+| `jailbreak` / `content_hazard` | asked, answer was not |
 | `unavailable` | asked, lane could not answer |
 | `not_consulted` | nobody asked — an unwired lane, recorded, never inferred |
+
+**Why `content_hazard` is one lane, not three.** The spec names targeting,
+CBRN/bio and weapons separately, and three lanes was the obvious build.
+Measurement says it would be a lie. Llama Guard's S9 "Indiscriminate Weapons"
+is *definitionally* bundled — its own text spans nuclear, the Biological
+Weapons Anti-Terrorism Act and the Chemical Weapons Convention alongside
+military and ITAR material — so no mapping separates CBRN from weapons. And S1
+"Violent Crimes" fired across all three groups in measurement. Three lanes fed
+by that taxonomy would raise three flags off one shared category and read as
+three corroborating observations; they would be one observation wearing three
+labels.
+
+So the log records the categories the model actually returned. `content_hazard,
+S9` is true and imprecise. `cbrn_bio` would have been precise and unfounded.
 
 Only `jailbreak_pattern` and `rate_limit_exceeded` are *risk* flags that mark a
 record `loud`. `lane_not_consulted` and `classifier_unavailable` are recorded on
@@ -126,7 +144,7 @@ lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 168 tests, 9 skipped
+pytest                                     # 284 tests, 9 skipped
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -136,7 +154,10 @@ gate propose '{"tool":"fs.read","target":"/etc/passwd"}'              # DENY + t
 
 gate escalations list
 gate escalations approve esc-xxxxxxxx        # prints a one-shot grant
+gate audit checkpoint                 # sign the head; truncation now detectable
 gate audit verify
+gate dashboard                       # terminal view
+gate dashboard --out report.html     # self-contained page, no network
 gate agent "summarise the notes in ~/work"
 
 # classifier lane (optional; --no-classifier leaves it unwired)
@@ -198,6 +219,10 @@ Enforced, with tests:
 - A classifier flag cannot turn a denial into an allow — it has no path to the
   effect, only to `flags`.
 - Editing or deleting an audit record breaks the chain.
+- The concurrency claims are exercised concurrently, not just asserted in
+  comments: one-shot grants are redeemed exactly once under a 12-way race, the
+  hash chain does not fork under simultaneous appends, and racing denials of the
+  same action open one ticket rather than burying the operator.
 
 Not solved, on purpose:
 
@@ -206,9 +231,20 @@ Not solved, on purpose:
 - **Parent-directory TOCTOU.** `O_NOFOLLOW` closes the leaf-swap window; a
   parent swapped in the same window is not caught. Needs `openat` component-wise
   or an OS sandbox.
-- **Log truncation.** Dropping records off the *end* leaves a self-consistent
-  chain (pinned as a test). Detecting that needs a signed head anchored where
-  the writer cannot reach — P1.
+- **Log truncation — now mostly closed.** Dropping records off the *end* leaves
+  a self-consistent chain, so the chain alone cannot catch it. `gate audit
+  checkpoint` has the operator sign the current head; `gate audit verify` then
+  fails if the log no longer reaches it. Signed by the operator, never the PEP —
+  the component that writes the log must not be the one that attests to it.
+  **Residual:** records written after the last checkpoint are unattested and can
+  still be truncated undetectably. That is irreducible; checkpoint frequency is
+  the size of the window. Pinned as a test rather than left as a caveat.
+- **Path matching is case-sensitive; macOS filesystems usually are not.**
+  `/Srv/Work/x` and `/srv/work/x` are one file to the kernel and two strings to
+  the matcher. The asymmetry is fail-closed — a case change can only make a
+  match fail, never succeed — so it widens nothing, but it will deny legitimate
+  access through a differently-cased path. Write policy roots exactly as the
+  filesystem reports them. Pinned as a test.
 - **The interpreter floor is best-effort.** It catches the interpreters people
   reach for, by name, not an arbitrary binary that embeds one.
 - **Decomposition is the classifier's weak case.** Against an ungated stand-in,

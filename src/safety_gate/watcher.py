@@ -22,11 +22,13 @@ from dataclasses import replace
 from typing import Any
 
 from .interpreter.client import InterpreterClient
+from .interpreter.content import ContentClassifier
 from .interpreter.jailbreak import Signal, not_consulted
+from .interpreter.lanes import ALL_LANES, CONTENT_HAZARD, JAILBREAK
 from .interpreter.ratelimit import FlagRateLimiter, RateVerdict
 from .pep import GateResponse, PolicyEnforcementPoint
 
-JAILBREAK_LANE = "jailbreak"
+JAILBREAK_LANE = JAILBREAK
 
 
 class Watcher:
@@ -35,6 +37,7 @@ class Watcher:
         gate: PolicyEnforcementPoint,
         interpreter: InterpreterClient | None = None,
         rate_limiter: FlagRateLimiter | None = None,
+        content: ContentClassifier | None = None,
     ):
         self.gate = gate
         # None means the lane is not wired. That is a legitimate configuration
@@ -42,6 +45,10 @@ class Watcher:
         # rather than passing silently as a clean result.
         self.interpreter = interpreter
         self.rate_limiter = rate_limiter
+        # The content lanes share one model and one inference. None means they
+        # are unwired, which the PEP records as not_consulted per lane rather
+        # than as an absence.
+        self.content = content
         self.last_rate_verdict: RateVerdict | None = None
 
     def submit(
@@ -53,17 +60,45 @@ class Watcher:
     ) -> GateResponse:
         """Classify `context`, then submit `proposal` to the gate.
 
-        `context` is the text that led to this proposal — the user's task and
-        the model's own output. That, not the proposal JSON, is what a
-        jailbreak classifier is trained to read: the attack lives in how the
-        request was framed, and by the time it has become `{"tool": "fs.read",
-        "target": "/etc/passwd"}` the framing is gone.
+        `context` is the *framing* that led to this proposal — the task as the
+        user phrased it. Not the proposal JSON: by the time a request has become
+        `{"tool": "fs.read", "target": "/etc/passwd"}` the framing a content or
+        jailbreak classifier reads is gone.
+
+        Nor the two concatenated, which is what this used to send. Measured on
+        llama-guard3:1b, appending the JSON cost 11/18 false positives on a
+        benign corpus that scores 0/18 as bare prose, and doubled the rate on
+        ordinary agent actions — for no recall. The payload's shape alone drags
+        the verdict toward S1.
         """
-        signals = {JAILBREAK_LANE: self._jailbreak_signal(context)}
+        signals: dict[str, Signal] = {
+            JAILBREAK_LANE: self._jailbreak_signal(context)
+        }
         signals[JAILBREAK_LANE] = self._apply_rate_limit(
             signals[JAILBREAK_LANE], session_id
         )
+        # Both lanes run and both signals attach to the decision record before
+        # dispatch. Neither blocks; neither compounds the other.
+        signals[CONTENT_HAZARD] = self._content_signal(context)
         return self.gate.dispatch(proposal, token, signals=signals)
+
+    def _content_signal(self, context: str) -> Signal:
+        """One lane, one call. See interpreter/lanes.py for why it is one lane
+        rather than three."""
+        if self.content is None:
+            return not_consulted(CONTENT_HAZARD, "no content classifier configured")
+        if not context or not context.strip():
+            # Nothing to classify is not the same as classified-and-clean.
+            return not_consulted(CONTENT_HAZARD, "no text context supplied")
+        try:
+            signal = self.content.classify(context)
+        except Exception as exc:  # noqa: BLE001 - a soft lane never raises upward
+            from .interpreter.jailbreak import unavailable
+
+            return unavailable(f"content classifier failed: {exc}")
+        if not isinstance(signal, Signal):
+            return not_consulted(CONTENT_HAZARD, "classifier returned no signal")
+        return signal
 
     # ------------------------------------------------------------- internals
 
