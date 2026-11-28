@@ -31,6 +31,7 @@ class DenyReason(str, Enum):
     ARG_CONSTRAINT = "arg_constraint"
     NOT_ESCALATABLE = "not_escalatable"        # no human approval can reach it
     AUDIT_WRITE_FAILED = "audit_write_failed"  # unrecordable, therefore not permitted
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"  # unconfinable, therefore not permitted
     INVALID_GRANT = "invalid_grant"
     GRANT_EXPIRED = "grant_expired"
     GRANT_SPENT = "grant_spent"
@@ -48,7 +49,15 @@ class DenyReason(str, Enum):
 # would within a day mean nothing, and the flagged-but-allowed rung of the
 # graduated response would be gone. Operational flags are still recorded on
 # every record and are still greppable; they just do not raise the alarm.
-RISK_FLAGS = frozenset({"jailbreak_pattern", "rate_limit_exceeded"})
+def _risk_flags() -> frozenset[str]:
+    # Imported lazily: decision.py is the lowest layer and must not depend on
+    # the interpreter package at import time.
+    from .interpreter.lanes import risk_flags
+
+    return risk_flags() | {"rate_limit_exceeded"}
+
+
+RISK_FLAGS = _risk_flags()
 
 
 @dataclass(frozen=True)

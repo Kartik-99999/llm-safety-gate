@@ -23,10 +23,13 @@ Two properties the store is responsible for:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
+import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -97,6 +100,27 @@ class EscalationStore:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
 
+    @contextmanager
+    def _exclusive(self):
+        """Serialize find-then-create across threads and processes.
+
+        Without this, two denials of the same action racing each other both see
+        no pending ticket and both create one — with different random ids, so
+        the deduplication silently stops working under exactly the condition it
+        exists for: an agent retrying fast.
+
+        Held only by the public entry points. `_save` deliberately does not take
+        it, because it is called from inside this lock and flock on a second
+        descriptor would deadlock rather than nest.
+        """
+        lock_path = self.dir / ".lock"
+        with open(lock_path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def _path(self, ticket_id: str) -> Path:
         if "/" in ticket_id or ".." in ticket_id:
             raise ValueError(f"illegal ticket id {ticket_id!r}")
@@ -105,14 +129,17 @@ class EscalationStore:
     def open_ticket(
         self, session_id: str, proposal: ToolProposal, decision: Decision
     ) -> Ticket:
-        """Idempotent per (session, proposal digest)."""
+        """Idempotent per (session, proposal digest), including under a race."""
         digest = proposal.digest()
-        existing = self.find_pending(session_id, digest)
-        if existing is not None:
-            existing.proposal_count += 1
-            self._save(existing)
-            return existing
+        with self._exclusive():
+            existing = self.find_pending(session_id, digest)
+            if existing is not None:
+                existing.proposal_count += 1
+                self._save(existing)
+                return existing
+            return self._create(session_id, proposal, decision, digest)
 
+    def _create(self, session_id, proposal, decision, digest) -> Ticket:
         ticket = Ticket(
             ticket_id=f"esc-{secrets.token_hex(4)}",
             session_id=session_id,
@@ -150,26 +177,42 @@ class EscalationStore:
         return sorted(out, key=lambda t: t.created_at)
 
     def resolve(self, ticket_id: str, status: str, note: str = "") -> Ticket:
-        ticket = self.load(ticket_id)
-        if ticket is None:
-            raise KeyError(f"no such ticket: {ticket_id}")
-        if ticket.status != PENDING:
-            raise ValueError(
-                f"ticket {ticket_id} is already {ticket.status}; a decision on "
-                "an escalation is made once"
-            )
-        ticket.status = status
-        ticket.resolved_at = int(time.time())
-        ticket.note = note
-        self._save(ticket)
-        return ticket
+        # Under the same lock as creation: "a decision is made once" has to hold
+        # against two operators approving simultaneously, not just sequentially.
+        with self._exclusive():
+            ticket = self.load(ticket_id)
+            if ticket is None:
+                raise KeyError(f"no such ticket: {ticket_id}")
+            if ticket.status != PENDING:
+                raise ValueError(
+                    f"ticket {ticket_id} is already {ticket.status}; a decision on "
+                    "an escalation is made once"
+                )
+            ticket.status = status
+            ticket.resolved_at = int(time.time())
+            ticket.note = note
+            self._save(ticket)
+            return ticket
 
     def _save(self, ticket: Ticket) -> None:
         path = self._path(ticket.ticket_id)
-        tmp = path.with_suffix(".json.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(ticket.as_dict(), fh, indent=2, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        # A *unique* temp name. A shared one (path + ".tmp") races with itself:
+        # two writers create it, the first renames it away, and the second's
+        # os.replace fails with ENOENT on a file it thought it owned.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.dir), prefix=f".{ticket.ticket_id}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(ticket.as_dict(), fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        except BaseException:
+            # Never leave a stray temp file behind to confuse a later listing.
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise

@@ -258,7 +258,9 @@ def test_flags_on_an_allow_are_logged_loudly(harness):
     )
     decisions = [r for r in harness.audit.records() if r["event"] == "decision"]
     assert decisions[-1]["body"]["loud"] is True
-    assert decisions[-1]["body"]["decision"]["flags"] == ["jailbreak_pattern"]
+    # `in`, not equality — the unwired content lanes each contribute
+    # lane_not_consulted alongside.
+    assert "jailbreak_pattern" in decisions[-1]["body"]["decision"]["flags"]
 
 
 # -------------------------------------------------------- fail-closed on error

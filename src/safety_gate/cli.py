@@ -15,11 +15,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .audit import AuditLog
+from .audit import AuditLog, CheckpointStore, sign_head, verify_checkpoint
 from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
 from .keys import ensure_keypair, load_private_key, load_public_key
 from .policy import PolicyError, TargetMatcher, load_policy
 from .tokens import (
+    GrantError,
     ScopeEntry,
     SpendLedger,
     mint_oneshot_token,
@@ -184,12 +185,22 @@ def _watcher(args: argparse.Namespace):
     from .watcher import Watcher
 
     endpoint = None if getattr(args, "no_classifier", False) else args.classifier
-    return Watcher.from_endpoint(
+    watcher = Watcher.from_endpoint(
         _gate(args),
         endpoint,
-        timeout=getattr(args, "classifier_timeout", 2.0),
+        timeout=getattr(args, "classifier_timeout", 3.0),
         rate_limiter=FlagRateLimiter(),
     )
+
+    # Content lanes are off unless a model is named. Off means the three lanes
+    # record themselves as not_consulted on every decision — visibly unwired,
+    # never mistaken for three clean results.
+    model = getattr(args, "content_model", None)
+    if model:
+        from .interpreter.content import LlamaGuardOllamaClassifier
+
+        watcher.content = LlamaGuardOllamaClassifier(model)
+    return watcher
 
 
 def cmd_propose(args: argparse.Namespace) -> int:
@@ -350,14 +361,36 @@ def cmd_audit(args: argparse.Namespace) -> int:
     _, state_dir, _ = _paths(args)
     log = AuditLog(state_dir / "audit.log")
 
+    key_dir, _, _ = _paths(args)
+    store = CheckpointStore(state_dir / "audit.checkpoint")
+
+    if args.audit_command == "checkpoint":
+        # Signed by the operator, never by the PEP: the component that writes
+        # the log must not be the one that attests to it.
+        checkpoint = sign_head(log, load_private_key(key_dir))
+        store.save(checkpoint)
+        print(f"signed record {checkpoint.seq} ({checkpoint.hash[:12]}…)")
+        print("truncation back past this point is now detectable")
+        return 0
+
     if args.audit_command == "verify":
         result = log.verify()
-        if result.ok:
-            print(f"chain intact — {result.records} records")
-            return 0
-        print(f"CHAIN BROKEN at record {result.broken_at}: {result.detail}",
-              file=sys.stderr)
-        return 1
+        if not result.ok:
+            print(f"CHAIN BROKEN at record {result.broken_at}: {result.detail}",
+                  file=sys.stderr)
+            return 1
+
+        # The chain being self-consistent does not rule out truncation; only
+        # the operator's signature over an earlier head does.
+        signed = verify_checkpoint(log, store.load(), load_public_key(key_dir))
+        if not signed.ok:
+            print(f"chain intact — {result.records} records", file=sys.stderr)
+            print(f"CHECKPOINT FAILED: {signed.detail}", file=sys.stderr)
+            return 1
+
+        print(f"chain intact — {result.records} records")
+        print(f"checkpoint: {signed.detail}")
+        return 0
 
     records = list(log.records())
     for record in records[-args.n :]:
@@ -387,7 +420,33 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
                         help="jailbreak lane endpoint (default: %(default)s)")
     parser.add_argument("--classifier-timeout", type=float, default=2.0)
     parser.add_argument("--no-classifier", action="store_true",
-                        help="leave the lane unwired; logged as not_consulted")
+                        help="leave the jailbreak lane unwired; logged as not_consulted")
+    parser.add_argument("--content-model", default=None,
+                        help="enable the content_hazard lane with this Ollama guard "
+                             "model (e.g. llama-guard3:1b); omitted means the "
+                             "lane logs as not_consulted")
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    """Render the Validator view. Read-only: never writes to the log."""
+    from .dashboard import render_html, render_text, summarize
+
+    _, state_dir, _ = _paths(args)
+    log = AuditLog(state_dir / "audit.log")
+    summary = summarize(log)
+
+    if args.out:
+        out = Path(args.out)
+        out.write_text(render_html(summary))
+        print(f"wrote {out}  ({summary.records} records)")
+        if not summary.verified:
+            print("WARNING: hash chain does not verify — the figures are unreliable",
+                  file=sys.stderr)
+        # Non-zero on a broken chain, so a scripted caller notices.
+        return 0 if summary.verified else 1
+
+    print(render_text(summary))
+    return 0 if summary.verified else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -443,9 +502,16 @@ def build_parser() -> argparse.ArgumentParser:
     e_rej.add_argument("--note", default="")
     p_esc.set_defaults(func=cmd_escalations)
 
+    p_dash = sub.add_parser("dashboard", help="render a view over the audit log")
+    p_dash.add_argument("--out", default=None,
+                        help="write a self-contained HTML page here (default: terminal)")
+    p_dash.set_defaults(func=cmd_dashboard)
+
     p_audit = sub.add_parser("audit", help="verify or read the log")
     audit_sub = p_audit.add_subparsers(dest="audit_command", required=True)
     audit_sub.add_parser("verify")
+    audit_sub.add_parser("checkpoint",
+                          help="sign the current head so truncation is detectable")
     a_tail = audit_sub.add_parser("tail")
     a_tail.add_argument("-n", type=int, default=20)
     p_audit.set_defaults(func=cmd_audit)
@@ -460,6 +526,11 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except PolicyError as exc:
         print(f"policy error: {exc}", file=sys.stderr)
+        return 2
+    except GrantError as exc:
+        # Asking for more than the policy ceiling permits is an ordinary
+        # operator mistake — a refusal with a readable reason, not a traceback.
+        print(f"refused: {exc}", file=sys.stderr)
         return 2
     except (KeyError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

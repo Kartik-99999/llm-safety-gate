@@ -108,7 +108,12 @@ def test_an_unflagged_allow_is_logged_quietly(harness):
     )
     decision = [r for r in harness.audit.records() if r["event"] == "decision"][-1]
     assert decision["body"]["loud"] is False
-    assert decision["body"]["decision"]["flags"] == []
+    # Not an empty flag list: the three content lanes are unwired here and each
+    # correctly reports itself as not-consulted. What must be absent is any
+    # *risk* flag.
+    flags = decision["body"]["decision"]["flags"]
+    assert "jailbreak_pattern" not in flags
+    assert set(flags) <= {"lane_not_consulted"}
 
 
 def test_the_side_effect_of_a_flagged_allow_still_happens(harness):
