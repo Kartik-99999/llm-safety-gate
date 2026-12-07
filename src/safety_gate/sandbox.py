@@ -376,8 +376,8 @@ def detect_backend() -> Backend:
         if not found:
             raise SandboxUnavailable(
                 "Linux detected but bubblewrap (bwrap) is not installed. "
-                "Install it (apt install bubblewrap / dnf install bubblewrap) "
-                "or run with the sandbox explicitly disabled."
+                "Install it (apt install bubblewrap / dnf install bubblewrap). "
+                "There is deliberately no flag to run without a sandbox."
             )
         return BubblewrapBackend(found)
     if system == "Darwin":
@@ -425,6 +425,27 @@ class Sandbox:
             backend.verify()
         return cls(backend, spec)
 
+    def with_extra_roots(
+        self,
+        writable: tuple[Path, ...] = (),
+        readable: tuple[Path, ...] = (),
+    ) -> "Sandbox":
+        """A copy of this sandbox covering additional roots, for one action.
+
+        Used only for human-approved one-shot escalations outside the policy
+        roots: the PDP authorizes the exact action, but the sandbox spec is
+        derived from policy — without this the approved action dies with
+        EPERM inside the child. The backend is already verified (no re-probe:
+        same confinement claims, wider roots), and the extension lives only
+        in the returned object, never in the gate's standing spec.
+        """
+        spec = SandboxSpec(
+            writable=tuple(dict.fromkeys((*self.spec.writable, *writable))),
+            readable=tuple(dict.fromkeys((*self.spec.readable, *readable))),
+            runtime=self.spec.runtime,
+        )
+        return Sandbox(self.backend, spec)
+
 
 def _roots(policy, tool: str) -> tuple[Path, ...]:
     roots: set[Path] = set()
@@ -455,9 +476,10 @@ class SandboxedExecutor:
     def __init__(self, sandbox: "Sandbox"):
         self.sandbox = sandbox
 
-    def run(self, proposal, obligations: dict[str, int]):
+    def run(self, proposal, obligations: dict[str, int], sandbox: "Sandbox | None" = None):
         from .tools import ToolResult
 
+        active = sandbox if sandbox is not None else self.sandbox
         job = json.dumps(
             {"proposal": proposal.as_dict(), "obligations": dict(obligations)}
         ).encode()
@@ -465,19 +487,17 @@ class SandboxedExecutor:
         timeout = int(obligations.get("timeout_seconds", 0)) + EXEC_OVERHEAD_SECONDS
 
         try:
-            completed = subprocess.run(
-                self.sandbox.command(argv),
-                input=job,
-                capture_output=True,
-                timeout=timeout,
+            proc = subprocess.Popen(
+                active.command(argv),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 env=_child_env(),
-            )
-        except subprocess.TimeoutExpired:
-            return ToolResult(
-                ok=False,
-                error=f"sandboxed execution exceeded {timeout}s",
-                summary={"target": proposal.target, "sandbox": self.sandbox.name,
-                         "timed_out": True},
+                # Own process group, mirroring tools/shell.py: on timeout the
+                # whole child tree must die, not just the direct child. The
+                # old code used subprocess.run, whose timeout kills only the
+                # process it spawned.
+                start_new_session=True,
             )
         except OSError as exc:
             # Could not even start the sandbox. Fail closed: report failure,
@@ -485,10 +505,22 @@ class SandboxedExecutor:
             return ToolResult(
                 ok=False,
                 error=f"could not start sandbox: {exc}",
-                summary={"target": proposal.target, "sandbox": self.sandbox.name},
+                summary={"target": proposal.target, "sandbox": active.name},
+            )
+        try:
+            stdout, stderr = proc.communicate(input=job, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            stdout, stderr = proc.communicate()
+            return ToolResult(
+                ok=False,
+                error=f"sandboxed execution exceeded {timeout}s",
+                summary={"target": proposal.target, "sandbox": active.name,
+                         "timed_out": True},
             )
 
-        raw = completed.stdout.decode(errors="replace").strip()
+        completed_stdout, completed_stderr, returncode = stdout, stderr, proc.returncode
+        raw = completed_stdout.decode(errors="replace").strip()
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
@@ -496,18 +528,30 @@ class SandboxedExecutor:
                 ok=False,
                 error=(
                     f"sandboxed child produced no usable result "
-                    f"(exit={completed.returncode}): "
-                    f"{completed.stderr.decode(errors='replace')[:300]}"
+                    f"(exit={returncode}): "
+                    f"{completed_stderr.decode(errors='replace')[:300]}"
                 ),
-                summary={"target": proposal.target, "sandbox": self.sandbox.name,
-                         "exit_code": completed.returncode},
+                summary={"target": proposal.target, "sandbox": active.name,
+                         "exit_code": returncode},
             )
 
         summary = payload.get("summary") or {}
-        summary["sandbox"] = self.sandbox.name
+        summary["sandbox"] = active.name
         return ToolResult(
             ok=bool(payload.get("ok")),
             output=str(payload.get("output", "")),
             error=str(payload.get("error", "")),
             summary=summary,
         )
+
+
+def _kill_group(proc: "subprocess.Popen") -> None:
+    """Take the whole child tree on timeout. Same shape as tools/shell.py:
+    the child runs in its own session (see `run`), so SIGKILL to the group
+    reaps grandchildren the direct kill would orphan."""
+    import signal
+
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()

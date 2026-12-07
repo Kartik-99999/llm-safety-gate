@@ -28,6 +28,13 @@ DEFAULT_LIMIT = 3
 DEFAULT_WINDOW_SECONDS = 60
 DEFAULT_COOLDOWN_SECONDS = 2.0
 
+# Sessions are keyed by an unverified token claim (see agent.py), so the key
+# space is attacker-chosen: without a cap, distinct garbage session ids grow
+# this dict without bound. 10k sessions × a few timestamps is noise; beyond
+# that the stalest entry is evicted. Eviction only forgets *flag counts* for
+# idle sessions — it cannot allow anything, since this limiter cannot refuse.
+MAX_TRACKED_SESSIONS = 10_000
+
 
 @dataclass(frozen=True)
 class RateVerdict:
@@ -78,6 +85,8 @@ class FlagRateLimiter:
     ) -> RateVerdict:
         """Record one decision and report where the session stands."""
         now = time.time() if now is None else now
+        if session_id not in self._events:
+            self._make_room(now)
         events = self._events.setdefault(session_id, deque())
 
         if flagged:
@@ -110,3 +119,23 @@ class FlagRateLimiter:
         cutoff = now - self.window_seconds
         while events and events[0] < cutoff:
             events.popleft()
+
+    def _make_room(self, now: float) -> None:
+        """Keep the session table bounded (see MAX_TRACKED_SESSIONS)."""
+        if len(self._events) < MAX_TRACKED_SESSIONS:
+            return
+        # First pass: drop sessions whose every event has expired — they
+        # would read as zero anyway.
+        cutoff = now - self.window_seconds
+        dead = [sid for sid, ev in self._events.items()
+                if not ev or ev[-1] < cutoff]
+        for sid in dead:
+            del self._events[sid]
+        # Still full (10k live sessions): evict the stalest. Forgetting an
+        # active session's flag count merely delays its advisory verdict.
+        while len(self._events) >= MAX_TRACKED_SESSIONS:
+            oldest = min(
+                self._events,
+                key=lambda sid: self._events[sid][-1] if self._events[sid] else -1,
+            )
+            del self._events[oldest]

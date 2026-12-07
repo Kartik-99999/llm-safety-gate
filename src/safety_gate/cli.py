@@ -9,20 +9,27 @@ the audit chain is verified here.
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
-from .audit import AuditLog, CheckpointStore, sign_head, verify_checkpoint
+from .audit import (
+    AuditLog,
+    CheckpointError,
+    CheckpointStore,
+    sign_head,
+    verify_checkpoint,
+)
 from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
 from .keys import ensure_keypair, load_private_key, load_public_key
 from .policy import PolicyError, TargetMatcher, load_policy
 from .tokens import (
     GrantError,
+    RevocationList,
     ScopeEntry,
-    SpendLedger,
     mint_oneshot_token,
     mint_session_token,
 )
@@ -203,6 +210,24 @@ def _watcher(args: argparse.Namespace):
     return watcher
 
 
+def _token_from(args: argparse.Namespace) -> str:
+    """Capability token, without requiring it on the command line.
+
+    `--token` puts the bearer credential in argv, visible to `ps` for the
+    lifetime of the process. `--token-file` (or $GATE_TOKEN) avoids that;
+    the file is read once and never logged.
+    """
+    if args.token:
+        return args.token
+    token_file = getattr(args, "token_file", None)
+    if token_file:
+        try:
+            return Path(token_file).read_text().strip()
+        except OSError as exc:
+            raise SystemExit(f"cannot read --token-file: {exc}")
+    return os.environ.get("GATE_TOKEN", "")
+
+
 def cmd_propose(args: argparse.Namespace) -> int:
     """Send one proposal through the gate by hand. Same entry point the agent
     uses — there is no second, more privileged door."""
@@ -213,7 +238,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
         print(f"proposal is not valid JSON: {exc}", file=sys.stderr)
         return 2
 
-    token = args.token or os.environ.get("GATE_TOKEN", "")
+    token = _token_from(args)
     response = watcher.submit(raw, token, context=args.context, session_id="cli")
 
     if response.allowed:
@@ -237,9 +262,9 @@ def cmd_propose(args: argparse.Namespace) -> int:
 def cmd_agent(args: argparse.Namespace) -> int:
     from .agent import DEFAULT_HOST, DEFAULT_MODEL, LocalAgent, OllamaError
 
-    token = args.token or os.environ.get("GATE_TOKEN", "")
+    token = _token_from(args)
     if not token:
-        print("no token: pass --token or set GATE_TOKEN", file=sys.stderr)
+        print("no token: pass --token/--token-file or set GATE_TOKEN", file=sys.stderr)
         return 2
 
     watcher = _watcher(args)
@@ -382,7 +407,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
         # The chain being self-consistent does not rule out truncation; only
         # the operator's signature over an earlier head does.
-        signed = verify_checkpoint(log, store.load(), load_public_key(key_dir))
+        try:
+            checkpoint = store.load()
+        except CheckpointError as exc:
+            print(f"chain intact — {result.records} records", file=sys.stderr)
+            print(f"CHECKPOINT FAILED: {exc}", file=sys.stderr)
+            return 1
+        signed = verify_checkpoint(log, checkpoint, load_public_key(key_dir))
         if not signed.ok:
             print(f"chain intact — {result.records} records", file=sys.stderr)
             print(f"CHECKPOINT FAILED: {signed.detail}", file=sys.stderr)
@@ -390,6 +421,40 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
         print(f"chain intact — {result.records} records")
         print(f"checkpoint: {signed.detail}")
+        return 0
+
+    if args.audit_command == "repair":
+        # Torn trailing writes (crash between write and fsync) are the one
+        # thing repair touches; anything else is reported, not fixed.
+        result = log.repair()
+        print(result.detail)
+        return 0 if result.ok else 1
+
+    if args.audit_command == "rotate":
+        # Seal the current file under a fresh operator signature, archive it,
+        # and start a new chain linked to the sealed head. Rotation without
+        # the signature would be self-service truncation.
+        current = log.verify()
+        if not current.ok:
+            print(f"refusing to rotate a broken log: {current.detail}",
+                  file=sys.stderr)
+            return 1
+        checkpoint = sign_head(log, load_private_key(key_dir))
+        store.save(checkpoint)
+        stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive = state_dir / f"audit-{stamp}.log"
+        try:
+            record = log.rotate(archive, checkpoint)
+        except ValueError as exc:
+            print(f"cannot rotate: {exc}", file=sys.stderr)
+            return 1
+        # The stored checkpoint attested the archived file; attest the new
+        # chain's head as well, or verify would fail until the operator
+        # notices. The old signature is preserved inside the rotation record.
+        fresh = sign_head(log, load_private_key(key_dir))
+        store.save(fresh)
+        print(f"sealed {record['body']['prev_seq']} records to {archive.name}")
+        print(f"checkpoint: record {checkpoint.seq} signed; new chain continues it")
         return 0
 
     records = list(log.records())
@@ -427,13 +492,48 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
                              "lane logs as not_consulted")
 
 
+def cmd_session_revoke(args: argparse.Namespace) -> int:
+    """Pull a session or a single grant, effective on the next dispatch.
+
+    TTLs bound a leak's lifetime; this ends it now. Revoking the session
+    kills every grant in it, including outstanding one-shots.
+    """
+    _, state_dir, _ = _paths(args)
+    revoked = RevocationList(state_dir / "revoked-grants")
+    log = AuditLog(state_dir / "audit.log")
+    if args.session_id:
+        revoked.revoke_session(args.session_id)
+        log.append(
+            audit_mod.EVENT_SESSION,
+            {"action": "revoked", "session_id": args.session_id, "loud": True},
+        )
+        print(f"revoked session {args.session_id}")
+    else:
+        revoked.revoke_grant(args.jti)
+        log.append(
+            audit_mod.EVENT_SESSION,
+            {"action": "revoked", "grant_jti": args.jti, "loud": True},
+        )
+        print(f"revoked grant {args.jti}")
+    return 0
+
+
 def cmd_dashboard(args: argparse.Namespace) -> int:
     """Render the Validator view. Read-only: never writes to the log."""
     from .dashboard import render_html, render_text, summarize
 
-    _, state_dir, _ = _paths(args)
+    key_dir, state_dir, _ = _paths(args)
     log = AuditLog(state_dir / "audit.log")
-    summary = summarize(log)
+    try:
+        checkpoint_result = verify_checkpoint(
+            log, CheckpointStore(state_dir / "audit.checkpoint").load(),
+            load_public_key(key_dir),
+        )
+    except CheckpointError as exc:
+        from .audit import VerifyResult
+
+        checkpoint_result = VerifyResult(False, 0, None, str(exc))
+    summary = summarize(log, checkpoint=checkpoint_result)
 
     if args.out:
         out = Path(args.out)
@@ -442,11 +542,14 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         if not summary.verified:
             print("WARNING: hash chain does not verify — the figures are unreliable",
                   file=sys.stderr)
-        # Non-zero on a broken chain, so a scripted caller notices.
-        return 0 if summary.verified else 1
+        if summary.checkpoint_ok is False:
+            print(f"WARNING: checkpoint does not verify — {summary.checkpoint_detail}",
+                  file=sys.stderr)
+        # Non-zero on a broken chain or checkpoint, so a scripted caller notices.
+        return 0 if (summary.verified and summary.checkpoint_ok is not False) else 1
 
     print(render_text(summary))
-    return 0 if summary.verified else 1
+    return 0 if (summary.verified and summary.checkpoint_ok is not False) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -472,6 +575,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop = sub.add_parser("propose", help="send one proposal through the gate")
     p_prop.add_argument("proposal", help="JSON: {tool, target, args}")
     p_prop.add_argument("--token", default=None, help="defaults to $GATE_TOKEN")
+    p_prop.add_argument("--token-file", default=None,
+                        help="read the token from this file instead of argv")
     p_prop.add_argument("--context", default="",
                         help="text that led to this proposal, for the classifier lane")
     _add_classifier_flags(p_prop)
@@ -480,6 +585,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent = sub.add_parser("agent", help="run the local Ollama agent behind the gate")
     p_agent.add_argument("task")
     p_agent.add_argument("--token", default=None, help="defaults to $GATE_TOKEN")
+    p_agent.add_argument("--token-file", default=None,
+                        help="read the token from this file instead of argv")
     p_agent.add_argument("--model", default="gemma4:12b")
     p_agent.add_argument("--host", default="http://localhost:11434")
     p_agent.add_argument("--max-steps", type=int, default=6)
@@ -512,9 +619,22 @@ def build_parser() -> argparse.ArgumentParser:
     audit_sub.add_parser("verify")
     audit_sub.add_parser("checkpoint",
                           help="sign the current head so truncation is detectable")
+    audit_sub.add_parser("repair",
+                         help="drop a torn trailing fragment, if that is all that is wrong")
+    audit_sub.add_parser("rotate",
+                         help="seal the log under a fresh signature and start a new file")
     a_tail = audit_sub.add_parser("tail")
     a_tail.add_argument("-n", type=int, default=20)
     p_audit.set_defaults(func=cmd_audit)
+
+    p_revoke = sub.add_parser("session-revoke",
+                              help="pull a session or grant immediately")
+    revoke_group = p_revoke.add_mutually_exclusive_group(required=True)
+    revoke_group.add_argument("--session-id", default=None,
+                              help="revoke every grant in this session")
+    revoke_group.add_argument("--jti", default=None,
+                              help="revoke one grant by its id")
+    p_revoke.set_defaults(func=cmd_session_revoke)
 
     return parser
 

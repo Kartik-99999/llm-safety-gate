@@ -38,6 +38,17 @@ EVENT_DECISION = "decision"        # every allow and every deny, without excepti
 EVENT_EXECUTION = "execution"      # what actually happened after an allow
 EVENT_ESCALATION = "escalation"    # ticket opened / approved / rejected
 EVENT_SESSION = "session"          # session opened
+EVENT_ROTATION = "rotation"        # this file continues a rotated-out predecessor
+
+
+class CheckpointError(Exception):
+    """A checkpoint file exists but cannot be trusted.
+
+    Raised, not folded into "absent": a corrupt checkpoint and a missing one
+    mean different things, and the latter must never be able to launder the
+    former. Deleting or mangling the file to blind truncation detection is
+    exactly the attack `verify_checkpoint` exists to catch.
+    """
 
 
 def canonical(obj: Any) -> str:
@@ -97,61 +108,206 @@ class AuditLog:
 
     @staticmethod
     def _tail(fh: Any) -> tuple[int, str]:
-        """(seq, hash) of the last record, or (0, GENESIS) for an empty log."""
-        fh.seek(0, os.SEEK_END)
-        size = fh.tell()
+        """(seq, hash) of the last record, or (0, GENESIS) for an empty log.
+
+        Walks backwards until the last *complete* line is in hand, however
+        large the final record is. A fixed-size window here was a permanent
+        fail-closed denial of service: one record bigger than the window made
+        every later append raise in `json.loads` on a line fragment, so the
+        PEP denied every subsequent action forever. Logs bricked that way
+        heal as soon as they are opened with this code — there is nothing to
+        repair, because the bytes were always fine.
+        """
+        raw = getattr(fh, "buffer", fh)  # binary view; text offsets are not bytes
+        raw.seek(0, os.SEEK_END)
+        size = raw.tell()
         if size == 0:
             return 0, GENESIS
-        window = min(size, 65536)
-        fh.seek(size - window)
-        chunk = fh.read()
-        lines = [ln for ln in chunk.splitlines() if ln.strip()]
-        if not lines:
-            return 0, GENESIS
-        last = json.loads(lines[-1])
-        return int(last["seq"]), str(last["hash"])
+        data = b""
+        offset = size
+        step = 65536
+        while True:
+            take = min(step, offset)
+            raw.seek(offset - take)
+            data = raw.read(take) + data
+            offset -= take
+            # The last line of the file is always complete — it ends at EOF.
+            # What may be a fragment is the *first* line of the buffer, when
+            # the window starts mid-record. So: drop trailing newlines, then
+            # the last line is everything after the final newline — unless
+            # there is no newline and more file remains above, in which case
+            # the buffer holds only the tail of one giant record: read more.
+            stripped = data.rstrip(b"\n")
+            if not stripped:
+                if offset == 0:
+                    return 0, GENESIS
+                step *= 2
+                continue
+            nl = stripped.rfind(b"\n")
+            if nl == -1 and offset > 0:
+                step *= 2
+                continue
+            last = json.loads(stripped[nl + 1 :].decode("utf-8"))
+            return int(last["seq"]), str(last["hash"])
 
     def records(self) -> Iterator[dict[str, Any]]:
         if not self.path.exists():
             return
         with open(self.path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    yield json.loads(line)
+            # Shared lock held for the whole iteration: without it a reader
+            # can observe a half-flushed append and misreport a healthy log
+            # as corrupt — or crash on a torn line instead of reporting it.
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            try:
+                for line in fh:
+                    if line.strip():
+                        yield json.loads(line)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def verify(self) -> VerifyResult:
-        """Walk the chain. Reports the first record where it breaks."""
+        """Walk the chain. Reports the first record where it breaks.
+
+        Never raises on log content: an unreadable line is a failed
+        verification with a line number, not an exception in the caller.
+        """
         expected_prev = GENESIS
         expected_seq = 1
         count = 0
-        for lineno, record in enumerate(self.records(), start=1):
-            try:
-                if record.get("prev") != expected_prev:
-                    return VerifyResult(
-                        False, count, record.get("seq"),
-                        f"record {record.get('seq')} (line {lineno}) chains to "
-                        f"{record.get('prev')}, expected {expected_prev} — a "
-                        "record before it was altered or removed",
-                    )
-                if record.get("seq") != expected_seq:
-                    return VerifyResult(
-                        False, count, record.get("seq"),
-                        f"line {lineno}: seq {record.get('seq')}, expected "
-                        f"{expected_seq} — records were removed or reordered",
-                    )
-                recomputed = record_hash(record)
-                if recomputed != record.get("hash"):
-                    return VerifyResult(
-                        False, count, record.get("seq"),
-                        f"record {record.get('seq')} (line {lineno}) has been "
-                        "edited: its contents do not match its own hash",
-                    )
-            except (TypeError, ValueError) as exc:
-                return VerifyResult(False, count, None, f"line {lineno}: {exc}")
-            expected_prev = str(record["hash"])
-            expected_seq += 1
-            count += 1
+        lineno = 0
+        try:
+            for lineno, record in enumerate(self.records(), start=1):
+                try:
+                    if record.get("prev") != expected_prev:
+                        return VerifyResult(
+                            False, count, record.get("seq"),
+                            f"record {record.get('seq')} (line {lineno}) chains to "
+                            f"{record.get('prev')}, expected {expected_prev} — a "
+                            "record before it was altered or removed",
+                        )
+                    if record.get("seq") != expected_seq:
+                        return VerifyResult(
+                            False, count, record.get("seq"),
+                            f"line {lineno}: seq {record.get('seq')}, expected "
+                            f"{expected_seq} — records were removed or reordered",
+                        )
+                    recomputed = record_hash(record)
+                    if recomputed != record.get("hash"):
+                        return VerifyResult(
+                            False, count, record.get("seq"),
+                            f"record {record.get('seq')} (line {lineno}) has been "
+                            "edited: its contents do not match its own hash",
+                        )
+                except (TypeError, ValueError) as exc:
+                    return VerifyResult(False, count, None, f"line {lineno}: {exc}")
+                expected_prev = str(record["hash"])
+                expected_seq += 1
+                count += 1
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            # Raised by the reader itself (a torn or non-JSON line), outside
+            # any single record's field checks.
+            return VerifyResult(
+                False, count, None,
+                f"line {lineno + 1}: unreadable record ({exc}); "
+                "see `gate audit repair` if this is a torn trailing write",
+            )
         return VerifyResult(True, count, None, f"{count} records, chain intact")
+
+    def repair(self) -> VerifyResult:
+        """Drop a torn trailing fragment, if — and only if — that is all that
+        is wrong.
+
+        A crash between `write` and `fsync` can leave a partial final line.
+        That line fails to parse on every append, which would otherwise deny
+        all future actions. Repair removes the unparseable tail and keeps
+        every complete, chain-verified record. It refuses anything else: a
+        log whose last line parses has nothing to repair, and a log whose
+        earlier records do not verify is evidence of tampering, not of a
+        torn write.
+        """
+        with open(self.path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    raw = self.path.read_bytes()
+                except OSError as exc:
+                    return VerifyResult(False, 0, None, f"cannot read log: {exc}")
+                if not raw.strip():
+                    return VerifyResult(True, 0, None, "log is empty — nothing to repair")
+                # Bytes throughout: decoding and re-encoding could shift the
+                # truncation point on non-UTF-8 content.
+                blines = raw.splitlines(keepends=True)
+                try:
+                    if blines[-1].strip():
+                        json.loads(blines[-1])
+                except ValueError:
+                    pass  # torn tail — the one case repair handles
+                else:
+                    return VerifyResult(
+                        True, len([ln for ln in blines if ln.strip()]), None,
+                        "last record parses — nothing to repair",
+                    )
+                # The kept bytes are a strict prefix of the current content,
+                # so truncate-in-place on the locked handle: one syscall, no
+                # second fd, no window where the file is empty.
+                kept = b"".join(blines[:-1])
+                try:
+                    fh.flush()
+                    os.ftruncate(fh.fileno(), len(kept))
+                    os.fsync(fh.fileno())
+                except OSError as exc:
+                    return VerifyResult(False, 0, None, f"cannot truncate log: {exc}")
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        result = self.verify()
+        if not result.ok:
+            return VerifyResult(
+                False, result.records, result.broken_at,
+                f"removed the torn tail but the remaining chain still fails: "
+                f"{result.detail}",
+            )
+        return VerifyResult(
+            True, result.records, None,
+            f"removed one torn trailing fragment; {result.detail}",
+        )
+
+    def rotate(self, archive_path: str | Path, checkpoint: "Checkpoint") -> dict[str, Any]:
+        """Seal this file and start a fresh chain linked to it.
+
+        Rotation without attestation would be self-service truncation — the
+        exact gap checkpoints exist to close. So rotate only seals a log
+        whose head the operator has *just* signed: the checkpoint must match
+        the current tail, and the fresh chain's first record carries the
+        predecessor's name, sequence, hash, and signature. Both files verify
+        independently afterwards, and the link between them is signed.
+        """
+        archive = Path(archive_path)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                seq, head = self._tail(fh)
+                if seq == 0:
+                    raise ValueError("refusing to rotate an empty log")
+                if checkpoint.seq != seq or checkpoint.hash != head:
+                    raise ValueError(
+                        "checkpoint does not match the log head — rotate seals "
+                        "only an attested log"
+                    )
+                fh.flush()
+                os.replace(self.path, archive)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fresh = AuditLog(self.path)
+        return fresh.append(
+            EVENT_ROTATION,
+            {
+                "prev_file": archive.name,
+                "prev_seq": seq,
+                "prev_hash": head,
+                "checkpoint": checkpoint.as_dict(),
+            },
+        )
 
 
 # ------------------------------------------------------------- checkpoints
@@ -209,6 +365,13 @@ class CheckpointStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def load(self) -> "Checkpoint | None":
+        """Load the checkpoint, or None if none was ever recorded.
+
+        Raises CheckpointError if the file exists but is unreadable or
+        malformed. "Corrupt" must never read as "absent": mangling the file
+        is how you blind truncation detection, and verify must fail loudly
+        on it rather than report a clean bill of health.
+        """
         if not self.path.exists():
             return None
         try:
@@ -217,8 +380,10 @@ class CheckpointStore:
                 seq=int(raw["seq"]), hash=str(raw["hash"]),
                 signed_at=int(raw["signed_at"]), signature=str(raw["signature"]),
             )
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise CheckpointError(
+                f"checkpoint file {self.path} exists but cannot be trusted: {exc}"
+            ) from exc
 
     def save(self, checkpoint: "Checkpoint") -> None:
         tmp = self.path.with_suffix(".tmp")
@@ -232,8 +397,12 @@ class CheckpointStore:
 
 def sign_head(log: "AuditLog", private_key: Any) -> Checkpoint:
     """Sign the log's current head. Operator-side only."""
-    with open(log.path, "a+", encoding="utf-8") as fh:
-        seq, head = AuditLog._tail(fh)
+    with open(log.path, "rb") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+        try:
+            seq, head = AuditLog._tail(fh)
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     if seq == 0:
         raise ValueError("refusing to checkpoint an empty log")
     checkpoint = Checkpoint(
@@ -252,9 +421,22 @@ def verify_checkpoint(
     Three distinct failures, kept distinct because they mean different things:
     a bad signature means the checkpoint itself was forged; a short log means
     records were truncated; a hash mismatch means the history was rewritten.
+
+    A fourth: no checkpoint at all over a non-empty log. That used to read as
+    "ok, advisory" — which meant deleting the checkpoint file silently blinded
+    truncation detection while verify kept exiting 0. Now it fails: the only
+    log that verifies without a checkpoint is an empty one, which has nothing
+    to attest to.
     """
     if checkpoint is None:
-        return VerifyResult(True, 0, None, "no checkpoint recorded — tail truncation undetectable")
+        count = sum(1 for _ in log.records())
+        if count == 0:
+            return VerifyResult(True, 0, None, "no records yet — nothing to attest")
+        return VerifyResult(
+            False, count, None,
+            f"{count} record(s) with no checkpoint recorded — tail truncation "
+            "undetectable. Run `gate audit checkpoint` to attest the head.",
+        )
 
     try:
         public_key.verify(bytes.fromhex(checkpoint.signature), checkpoint.signing_material())

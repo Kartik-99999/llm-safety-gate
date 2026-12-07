@@ -216,3 +216,41 @@ def test_html_escapes_hostile_content(harness):
     page = render_html(summarize(harness.audit))
     assert "<script>alert(1)</script>" not in page
     assert "&lt;script&gt;" in page
+
+
+def test_a_failed_checkpoint_is_headline_not_footnote(harness):
+    """The dashboard used to be blind to checkpoints: a truncated log with a
+    self-consistent chain rendered as a clean bill of health."""
+    from safety_gate.audit import VerifyResult
+
+    summary = summarize(
+        harness.audit,
+        checkpoint=VerifyResult(False, 0, None, "no checkpoint recorded"),
+    )
+    assert summary.checkpoint_ok is False
+    page = render_html(summary)
+    assert "Checkpoint FAILED" in page
+    assert "truncated" in page
+    text = render_text(summary)
+    assert "checkpoint FAILED" in text
+
+
+def test_a_holding_checkpoint_renders_quietly(harness):
+    from safety_gate.audit import VerifyResult
+
+    summary = summarize(
+        harness.audit,
+        checkpoint=VerifyResult(True, 3, None, "checkpoint at record 3 holds"),
+    )
+    assert summary.checkpoint_ok is True
+    assert "Checkpoint holds" in render_html(summary)
+    assert "checkpoint holds" in render_text(summary)
+
+
+def test_rotations_are_counted(harness):
+    from safety_gate.audit import EVENT_ROTATION
+
+    harness.audit.append(EVENT_ROTATION, {"prev_file": "audit-old.log"})
+    summary = summarize(harness.audit)
+    assert summary.rotations == 1
+    assert "Rotations" in render_html(summary)

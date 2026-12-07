@@ -61,6 +61,25 @@ def _normalize_path_tool(proposal: ToolProposal) -> ToolProposal:
     # directory cannot smuggle the path outside an allowlisted root.
     resolved = raw.resolve()
 
+    # resolve() sees symlinks, not hardlinks: a hardlink inside the workspace
+    # to an inode outside it reads and writes straight through every path
+    # check. Refuse multi-link targets here for a clean denial; tools/fs.py
+    # re-checks on the open fd so a link swapped in after this check is still
+    # caught. (Missing paths cannot be links yet; O_CREAT without O_EXCL on
+    # an attacker-planted link is covered by the open-time check.)
+    try:
+        # Directories always have nlink > 1 (their `.` entries) and cannot be
+        # hardlinked, so the check applies to non-directories only.
+        st = resolved.stat() if resolved.exists() else None
+        if st is not None and not resolved.is_dir() and st.st_nlink > 1:
+            raise NormalizationError(
+                f"target {resolved} has {st.st_nlink} hardlinks — refusing: a "
+                "link to an outside inode would bypass path checks. Copy the "
+                "file to a fresh inode instead."
+            )
+    except OSError as exc:
+        raise NormalizationError(f"target {resolved} cannot be stated: {exc}") from exc
+
     args: dict[str, Any] = dict(proposal.args)
     if proposal.tool == "fs.write":
         content = args.get("content")

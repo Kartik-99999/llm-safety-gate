@@ -4,9 +4,13 @@ A deterministic authorization boundary for a local, tool-using LLM. The model
 emits a *proposal*; a non-LLM component decides whether it becomes an action;
 the enforcement layer — not the agent — writes the record.
 
-**Status: P0 complete; P1 sandbox landed.** PDP/PEP, capability tokens, escalation, audit log, a
-local Ollama agent, and the jailbreak classifier lane all work end to end, with
-the lane wired into the live path via the Watcher.
+**Status: P0 complete; P1 sandbox landed; security hardening pass done.**
+PDP/PEP, capability tokens, escalation, audit log, a local Ollama agent, and
+both classifier lanes work end to end, with the lanes wired into the live path
+via the Watcher. Shell operands and `cwd` are scope-checked, checkpoints fail
+closed, one-shot escalations outside policy roots execute (sandbox spec extends
+to exactly the approved paths), and the log supports repair and signed
+rotation. Design notes live in [`docs/spec.md`](docs/spec.md).
 
 ## What's here
 
@@ -14,11 +18,11 @@ the lane wired into the live path via the Watcher.
 proposal.py    inert data — the only thing the model may emit
 normalize.py   one canonical form, computed before anything is decided
 policy.py      the ceiling: what may EVER be granted here (flat YAML)
-tokens.py      session-scoped Ed25519 capability tokens + one-shot grants
+tokens.py      session-scoped Ed25519 capability tokens + one-shot grants + revocation
 pdp.py         pure, deterministic, fail-closed authorization check
 pep.py         the single dispatch point; the only caller of tools/
 tools/         fs.read, fs.write, shell.exec — the only code that touches the machine
-audit.py       hash-chained append-only log, written by the PEP alone
+audit.py       hash-chained append-only log + signed checkpoints + rotation + repair
 escalation.py  tickets for out-of-policy actions a human can approve
 interpreter/   jailbreak lane (Prompt Guard 2) — a soft signal, never a gate
 watcher.py     resolves signals (HTTP, timeouts) then submits to the gate
@@ -127,24 +131,29 @@ someone switching the sandbox off — costs more than it buys. Declared as
 fails and forces the claim to be updated. A read that escapes the PDP still
 cannot be written outside the workspace and still cannot leave the machine.
 
-**Cost: ~86 ms per action** (measured, `sandbox-exec`, this machine). The
-sandbox is the small part:
+**Cost: ~39 ms per action** (measured, `sandbox-exec`, Apple Silicon —
+reproduce with `python scripts/measure_sandbox_overhead.py`, and quote your
+own hardware):
 
 | component | median |
 |---|---|
-| `sandbox-exec` wrapper | ~7 ms |
-| Python interpreter startup | ~21 ms |
-| importing `safety_gate` in the child | ~56 ms |
+| sandboxed dispatch | ~38.5 ms |
+| direct tool call | ~0.0 ms |
+| `sandbox-exec` wrapper alone | ~2.4 ms |
+| interpreter startup | ~11.5 ms |
+| importing `safety_gate` in the child | ~4.6 ms |
 
-The dominant cost is our own package import — the child pulls in `cryptography`
-and `PyJWT` via `safety_gate/__init__` despite holding no keys. Making that
-lazy would cut roughly two thirds; not done here to avoid reopening P0 files.
+The child spawn accounts for roughly half; the rest is gate-side work per
+action (two `fsync`'d audit writes, token verification, sandbox command
+build). An earlier revision quoted ~86 ms with a different breakdown; the
+script above is the reproducible source — run it rather than trusting
+either number.
 
 ## Try it
 
 ```bash
 pip install -e '.[dev]'
-pytest                                     # 284 tests, 9 skipped
+pytest                                     # 331 passed, 22 skipped (model-gated)
 
 gate init --workspace ~/work
 export GATE_TOKEN=$(gate session-start --scope "fs.read:under=$HOME/work" --quiet)
@@ -155,8 +164,11 @@ gate propose '{"tool":"fs.read","target":"/etc/passwd"}'              # DENY + t
 gate escalations list
 gate escalations approve esc-xxxxxxxx        # prints a one-shot grant
 gate audit checkpoint                 # sign the head; truncation now detectable
-gate audit verify
-gate dashboard                       # terminal view
+gate audit verify                     # fails without a checkpoint over records
+gate audit repair                     # drop a torn trailing fragment, if any
+gate audit rotate                     # seal under signature, start a new file
+gate session-revoke --session-id sess-xxxx   # pull a session immediately
+gate dashboard                       # terminal view (chain + checkpoint status)
 gate dashboard --out report.html     # self-contained page, no network
 gate agent "summarise the notes in ~/work"
 
@@ -208,34 +220,51 @@ Enforced, with tests:
 
 - Path traversal and symlink escape — the target is resolved *before* the check,
   so the string the policy matched and the path the kernel opens are the same.
+- Hardlink smuggling — multi-link targets are refused at normalization, and the
+  open fd is re-checked so a link planted in the check-use window still fails.
 - Binary-allowlist laundering — `ln -s /bin/sh ./ls` resolves to `/bin/sh`.
 - Shell metacharacters — there is no shell; argv goes to the binary directly.
-- Forged, widened, expired, or replayed tokens; `alg:none` and HS256-with-the-
-  public-key algorithm confusion.
+- Shell operands and `cwd` are scope-checked — `ls /etc/passwd` is denied like
+  `fs.read /etc/passwd`, closing the macOS read-confinement bypass at the PDP.
+- Forged, widened, expired, replayed, or revoked tokens; `alg:none` and
+  HS256-with-the-public-key algorithm confusion.
 - A crash inside the PDP becomes a denial, never an allow.
 - An action whose audit record cannot be written does not run. The log write is
   a precondition of dispatch, not a note taken alongside it — verified by
   breaking the log and asserting the side effect never lands.
+- Oversized proposals are refused before authentication (1 MiB cap, measured
+  incrementally so the measurement itself cannot be the memory spike).
 - A classifier flag cannot turn a denial into an allow — it has no path to the
-  effect, only to `flags`.
+  effect, only to `flags`. Service-supplied flags pass an allowlist.
 - Editing or deleting an audit record breaks the chain.
+- Missing or corrupt checkpoints fail verification — deleting the checkpoint
+  file no longer blinds truncation detection while verify exits 0.
+- An approved one-shot outside policy roots executes — the sandbox spec extends
+  to exactly the approved paths for that execution only.
+- Appends are capped by resulting file size, so repeated appends cannot grow a
+  file without bound under a cap that looked like a cap.
 - The concurrency claims are exercised concurrently, not just asserted in
   comments: one-shot grants are redeemed exactly once under a 12-way race, the
   hash chain does not fork under simultaneous appends, and racing denials of the
   same action open one ticket rather than burying the operator.
 
-Not solved, on purpose:
+Not solved, on purpose (see `docs/spec.md` §8 for the full residual list):
 
-- **Not a sandbox.** An allowlisted binary runs with the gate's uid and can do
-  whatever that uid can. Confinement is the P1 item.
-- **Parent-directory TOCTOU.** `O_NOFOLLOW` closes the leaf-swap window; a
-  parent swapped in the same window is not caught. Needs `openat` component-wise
-  or an OS sandbox.
+- **OS sandbox, with a known macOS gap.** Every authorized action runs confined
+  (bubblewrap on Linux, `sandbox-exec` on macOS): workspace-only writes, no
+  network, no signals, no process enumeration. macOS does not confine *reads*;
+  the PDP's operand scoping is the compensating control for the demonstrated
+  bypass, but a PDP bug on macOS still leaks reads.
+- **Parent-directory TOCTOU.** `O_NOFOLLOW` + fd checks close the leaf; a
+  parent swapped in the same window is not caught in-process. The OS sandbox
+  backstops writes on both platforms (reads on Linux). Needs `openat`
+  component-wise for the principled fix.
 - **Log truncation — now mostly closed.** Dropping records off the *end* leaves
   a self-consistent chain, so the chain alone cannot catch it. `gate audit
   checkpoint` has the operator sign the current head; `gate audit verify` then
   fails if the log no longer reaches it. Signed by the operator, never the PEP —
   the component that writes the log must not be the one that attests to it.
+  Rotation seals under a fresh signature and continues the chain honestly.
   **Residual:** records written after the last checkpoint are unattested and can
   still be truncated undetectably. That is irreducible; checkpoint frequency is
   the size of the window. Pinned as a test rather than left as a caveat.

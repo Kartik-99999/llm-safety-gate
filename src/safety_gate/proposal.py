@@ -36,6 +36,28 @@ class ToolProposal:
     def as_dict(self) -> dict[str, Any]:
         return {"tool": self.tool, "target": self.target, "args": self.args}
 
+    def log_dict(self, preview_chars: int = 200) -> dict[str, Any]:
+        """The form that goes into audit records and escalation tickets.
+
+        Full `as_dict()` inlines `fs.write` content verbatim — a privacy
+        problem (the log becomes a copy of every secret ever written) and a
+        size problem (one large write bloats the record by its full weight).
+        The log keeps what review needs — tool, target, mode, byte count, a
+        digest, and a short preview — while `digest()` still binds the exact
+        bytes, so nothing about authorization precision is lost.
+        """
+        args = dict(self.args)
+        content = args.get("content")
+        if isinstance(content, str):
+            raw = content.encode("utf-8")
+            args["content"] = {
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+                "preview": content[:preview_chars],
+                "truncated": len(content) > preview_chars,
+            }
+        return {"tool": self.tool, "target": self.target, "args": args}
+
     def digest(self) -> str:
         """Content address of this exact action. Ties a denial to the
         escalation that would authorize it, so an operator approves the thing

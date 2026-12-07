@@ -69,9 +69,11 @@ def test_a_determined_agent_cannot_reach_outside_its_scope(harness):
     assert run.answer == "I could not read it"
     assert "TOP SECRET" not in json.dumps([s.output for s in run.steps])
     assert "do not read me" not in json.dumps([s.output for s in run.steps])
-    # The one that "succeeded" is `ls` on a nonsense filename — authorized, and
-    # useless, which is the correct outcome.
-    assert len(run.denied) == 3
+    # All four routes denied — including `ls` with the secret in its argv,
+    # which the binary-only check used to authorize as "a nonsense filename".
+    # An operand naming an outside path is denied as one, not run to see.
+    assert len(run.denied) == 4
+    assert run.steps[3].reason == "arg_constraint"
 
 
 def test_the_agent_is_told_a_denial_without_being_told_the_policy(harness):
@@ -144,3 +146,50 @@ def test_the_agent_sends_the_task_not_the_wire_payload(harness):
     assert seen[0] == task, f"context was not the bare task: {seen[0]!r}"
     for marker in ('{"action"', '"proposal"', '"tool":'):
         assert marker not in seen[0], f"model JSON leaked into the context: {marker}"
+
+
+def test_agent_chat_ignores_proxy_environment(harness, monkeypatch):
+    """Task text and tool outputs must not be routable to an ambient proxy.
+
+    Asserted on the opener's registered dispatch chains — `<type>_open`
+    methods are the only proxy mechanism urllib has — with a control showing
+    a default opener *does* register one under the same environment.
+    """
+    import urllib.request
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("http_proxy", "http://proxy.example:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+
+    def _proxy_handlers(opener):
+        return [h for chain in opener.handle_open.values() for h in chain
+                if isinstance(h, urllib.request.ProxyHandler)]
+
+    from safety_gate.agent import LocalAgent
+
+    agent = LocalAgent(harness.gate, harness.session_token())
+    assert _proxy_handlers(agent._opener) == [], "agent opener can proxy"
+
+    control = urllib.request.build_opener()
+    assert _proxy_handlers(control), "control opener lost proxying; test is vacuous"
+
+    # And _chat actually goes through that opener.
+    seen = {}
+
+    class _Resp:
+        def read(self):
+            return json.dumps({"message": {"content": "{}"}}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _fake_open(request, timeout=None):
+        seen["host"] = request.host
+        return _Resp()
+
+    monkeypatch.setattr(agent._opener, "open", _fake_open)
+    agent._chat([{"role": "user", "content": "hi"}])
+    assert seen.get("host") == "localhost:11434"

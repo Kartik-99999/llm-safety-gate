@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import os
 import secrets
 import time
 import uuid
@@ -344,6 +345,15 @@ def verify_token(token: str, public_key: Any, now: int | None = None) -> Grant:
     return grant
 
 
+def _ensure_private_file(path: Path) -> None:
+    """Create `path` with 0600 if missing. State files that name live grants
+    get the same treatment as keys and audit logs from birth."""
+    if path.exists():
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+
+
 class SpendLedger:
     """Records which one-shot grants have been used.
 
@@ -356,6 +366,7 @@ class SpendLedger:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_file(self.path)
 
     def try_spend(self, jti: str) -> bool:
         """Atomically claim `jti`. True if this call claimed it, False if it
@@ -377,4 +388,54 @@ class SpendLedger:
         if not self.path.exists():
             return False
         with open(self.path, "r", encoding="utf-8") as fh:
-            return any(line.strip() == jti for line in fh)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            try:
+                return any(line.strip() == jti for line in fh)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+class RevocationList:
+    """Operator-pulled sessions and grants.
+
+    TTLs bound the lifetime of a leaked token, but "wait for expiry" is not
+    an incident response. The operator revokes by session id (kills every
+    grant in the session, including one-shots) or by single jti, and the PEP
+    checks this list after verifying the signature: a revoked token is
+    cryptographically valid and still refused. Same shape as the spend
+    ledger — an append-only file under a lock — because it has the same
+    concurrency story.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_file(self.path)
+
+    def revoke_session(self, session_id: str) -> None:
+        self._add(f"session:{session_id}")
+
+    def revoke_grant(self, jti: str) -> None:
+        self._add(f"jti:{jti}")
+
+    def _add(self, entry: str) -> None:
+        with open(self.path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                for line in fh:
+                    if line.strip() == entry:
+                        return
+                fh.write(f"{entry}\n")
+                fh.flush()
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def revoked(self, session_id: str, jti: str) -> bool:
+        with open(self.path, "r", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            try:
+                entries = {line.strip() for line in fh if line.strip()}
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return f"session:{session_id}" in entries or f"jti:{jti}" in entries

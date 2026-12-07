@@ -47,6 +47,11 @@ class Summary:
     failed_executions: int = 0
     escalations: int = 0
     sessions: int = 0
+    rotations: int = 0
+    # None means "not checked" (the caller did not supply a checkpoint
+    # verdict); False means checked-and-failed and is headline-worthy.
+    checkpoint_ok: bool | None = None
+    checkpoint_detail: str = ""
     deny_reasons: Counter = field(default_factory=Counter)
     tools: Counter = field(default_factory=Counter)
     lane_fired: Counter = field(default_factory=Counter)
@@ -65,9 +70,16 @@ class Summary:
         return self.denies / self.decisions if self.decisions else 0.0
 
 
-def summarize(log: AuditLog, verify: VerifyResult | None = None) -> Summary:
+def summarize(
+    log: AuditLog,
+    verify: VerifyResult | None = None,
+    checkpoint: VerifyResult | None = None,
+) -> Summary:
     result = verify if verify is not None else log.verify()
     summary = Summary(verified=result.ok, verify_detail=result.detail)
+    if checkpoint is not None:
+        summary.checkpoint_ok = checkpoint.ok
+        summary.checkpoint_detail = checkpoint.detail
 
     heat: dict[tuple[str, str], int] = defaultdict(int)
     hours: list[str] = []
@@ -132,6 +144,8 @@ def summarize(log: AuditLog, verify: VerifyResult | None = None) -> Summary:
             summary.escalations += 1
         elif event == "session":
             summary.sessions += 1
+        elif event == "rotation":
+            summary.rotations += 1
 
     summary.heat = dict(heat)
     summary.hours = hours
@@ -193,6 +207,29 @@ def render_html(summary: Summary, title: str = "Safety gate — audit") -> str:
         + "</div></section>"
     )
 
+    # Checkpoint status second: the chain being self-consistent does not rule
+    # out truncation, so a dashboard blind to the checkpoint would launder a
+    # truncated log into a clean-looking chart just as happily.
+    if summary.checkpoint_ok is None:
+        cp_state, cp_icon, cp_word = "", "○", "not checked"
+    elif summary.checkpoint_ok:
+        cp_state, cp_icon, cp_word = "good", "✓", "holds"
+    else:
+        cp_state, cp_icon, cp_word = "critical", "✕", "FAILED"
+    parts.append(
+        f'<section class="chain {cp_state}">'
+        f'<span class="icon" aria-hidden="true">{cp_icon}</span>'
+        f'<div><strong>Checkpoint {cp_word}</strong>'
+        f'<p>{html.escape(summary.checkpoint_detail or "no checkpoint verdict supplied")}</p>'
+        + (
+            ""
+            if summary.checkpoint_ok is not False
+            else "<p class=\"warn\">Records may have been truncated off the end "
+            "of this log. Treat the figures below as unreliable.</p>"
+        )
+        + "</div></section>"
+    )
+
     # Headline counts. Numbers, not a chart — a bar chart of four totals would
     # be decoration over a value you can just read.
     tiles = [
@@ -203,6 +240,7 @@ def render_html(summary: Summary, title: str = "Safety gate — audit") -> str:
          f"{summary.failed_executions} failed" if summary.failed_executions else "all ok"),
         ("Escalations", summary.escalations, ""),
         ("Sessions", summary.sessions, ""),
+        ("Rotations", summary.rotations, ""),
     ]
     parts.append('<section class="tiles">')
     for label, value, note in tiles:
@@ -299,6 +337,13 @@ def render_text(summary: Summary) -> str:
     out.append(f"{mark}chain {'intact' if summary.verified else 'BROKEN'} — {summary.verify_detail}")
     if not summary.verified:
         out.append("   figures below are derived from this log and are unreliable")
+    if summary.checkpoint_ok is None:
+        out.append(".. checkpoint not checked")
+    elif summary.checkpoint_ok:
+        out.append(f"OK checkpoint holds — {summary.checkpoint_detail}")
+    else:
+        out.append(f"!! checkpoint FAILED — {summary.checkpoint_detail}")
+        out.append("   records may have been truncated; figures below are unreliable")
     out.append("")
     out.append(f"  decisions {summary.decisions}   denied {summary.denies} "
                f"({summary.deny_rate:.0%})   loud {summary.loud}   "

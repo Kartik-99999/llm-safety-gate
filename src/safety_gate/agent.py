@@ -106,6 +106,11 @@ class LocalAgent:
         model: str = DEFAULT_MODEL,
         host: str = DEFAULT_HOST,
     ):
+        # Proxy-disabled opener, built once — same reasoning as the
+        # interpreter client. Chat traffic carries task text and tool
+        # outputs; routing it through an ambient HTTP_PROXY would hand
+        # both to whatever is listening there.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         # A bare PEP is accepted and wrapped, so the agent works with the
         # classifier lane deliberately unwired — which is then recorded as
         # NOT_CONSULTED rather than passing as a clean result.
@@ -197,7 +202,7 @@ class LocalAgent:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
+            with self._opener.open(request, timeout=180) as response:
                 body = json.loads(response.read())
         except urllib.error.URLError as exc:
             raise OllamaError(

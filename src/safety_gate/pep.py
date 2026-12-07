@@ -34,6 +34,7 @@ was reaching for (§4).
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -51,7 +52,7 @@ from .pdp import evaluate
 from .policy import Policy, load_policy
 from .sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
 from .proposal import ToolProposal
-from .tokens import Grant, GrantError, SpendLedger, verify_token
+from .tokens import Grant, GrantError, RevocationList, SpendLedger, verify_token
 
 # Set of denials that represent "you asked for something outside your grant"
 # rather than "your request did not parse". Only the former is escalatable —
@@ -70,6 +71,15 @@ ESCALATABLE = frozenset(
 # makes every decision record account for it immediately, including as
 # "nobody asked" until something actually wires it up.
 LANES = ALL_LANES
+
+# Largest proposal dispatch will consider: 1 MiB of serialized JSON. Without
+# a bound, a multi-gigabyte "proposal" is a memory-exhaustion vector against
+# the gate process itself — parsed, normalized, digested and logged before
+# anything says no. Refused before authentication, as parsing refuses before
+# authorization everywhere else in this function. Consequence, stated plainly:
+# single writes much above ~1 MiB cannot be proposed; policies with larger
+# max_bytes need chunked (append-mode) writes to use them.
+MAX_PROPOSAL_BYTES = 1_048_576
 
 
 def _with_signal_flags(decision: Decision, signals: dict[str, Signal]) -> Decision:
@@ -90,6 +100,30 @@ def _with_signal_flags(decision: Decision, signals: dict[str, Signal]) -> Decisi
 
 def _signals_as_dict(signals: dict[str, Signal] | None) -> dict[str, Any]:
     return {lane: signal.as_dict() for lane, signal in (signals or {}).items()}
+
+
+def _proposal_too_large(raw: Any) -> str | None:
+    """Refusal detail if `raw` exceeds MAX_PROPOSAL_BYTES, else None.
+
+    Measured incrementally over the serialized form and bailing at the
+    limit — measuring by serializing the whole thing first would itself be
+    the memory spike this exists to prevent. Sizes are approximate (chars,
+    not UTF-8 bytes); the bound is a DoS ceiling, not an exact accounting.
+    Unserializable input is refused here rather than later for the same
+    reason: whatever `from_dict` would say about it, this says cheaper.
+    """
+    try:
+        size = 0
+        for chunk in json.JSONEncoder(default=str).iterencode(raw):
+            size += len(chunk)
+            if size > MAX_PROPOSAL_BYTES:
+                return (
+                    f"proposal exceeds the {MAX_PROPOSAL_BYTES}-byte limit "
+                    f"({size}+ bytes and counting)"
+                )
+        return None
+    except Exception as exc:  # noqa: BLE001 - hostile __str__, deep nesting, ...
+        return f"proposal is not measurable input ({type(exc).__name__}: {exc})"
 
 
 class AuditWriteFailure(Exception):
@@ -142,6 +176,7 @@ class PolicyEnforcementPoint:
         escalations: EscalationStore,
         executor: SandboxedExecutor | None = None,
         sandbox_error: str | None = None,
+        revocations: RevocationList | None = None,
     ):
         self.policy = policy
         # Public key only. This process cannot mint a grant for itself even if
@@ -150,6 +185,9 @@ class PolicyEnforcementPoint:
         self._audit = audit_log
         self._spend = spend_ledger
         self._escalations = escalations
+        # Operator-pulled sessions/grants. None (tests, mostly) means no list
+        # to check; from_paths always wires the real one.
+        self._revocations = revocations
         # The only thing that executes anything. None means no verified
         # sandbox: the gate then denies actions rather than running them
         # unconfined. `sandbox_error` carries the reason so the denial explains
@@ -188,6 +226,7 @@ class PolicyEnforcementPoint:
             escalations=EscalationStore(state / "escalations"),
             executor=executor,
             sandbox_error=sandbox_error,
+            revocations=RevocationList(state / "revoked-grants"),
         )
 
     # ---------------------------------------------------------------- dispatch
@@ -246,6 +285,19 @@ class PolicyEnforcementPoint:
         #    was not consulted.
         resolved = self._resolve_signals(signals)
 
+        # 0b. Size before anything else touches it. A proposal is untrusted
+        #     bytes until proven otherwise, and "otherwise" must not require
+        #     parsing, normalizing and logging the whole thing first.
+        oversized = _proposal_too_large(raw_proposal)
+        if oversized is not None:
+            return self._refuse(
+                deny(DenyReason.MALFORMED_PROPOSAL, oversized),
+                session_id="<unverified>",
+                proposal=None,
+                raw="<oversized proposal withheld>",
+                signals=resolved,
+            )
+
         # 1. Who is asking, and what were they granted?
         try:
             grant = verify_token(token, self.public_key)
@@ -253,6 +305,23 @@ class PolicyEnforcementPoint:
             return self._refuse(
                 deny(exc.reason, exc.detail),
                 session_id="<unverified>",
+                proposal=None,
+                raw=raw_proposal,
+                signals=resolved,
+            )
+
+        # 1b. Valid signature is not the whole story: the operator may have
+        #     pulled this session or grant after minting it.
+        if self._revocations is not None and self._revocations.revoked(
+            grant.session_id, grant.jti
+        ):
+            return self._refuse(
+                deny(
+                    DenyReason.GRANT_REVOKED,
+                    f"session {grant.session_id} (grant {grant.jti}) was "
+                    "revoked by the operator",
+                ),
+                session_id=grant.session_id,
                 proposal=None,
                 raw=raw_proposal,
                 signals=resolved,
@@ -377,7 +446,7 @@ class PolicyEnforcementPoint:
             {
                 "session_id": session_id,
                 "decision": decision.as_dict(),
-                "proposal": proposal.as_dict() if proposal else {"raw": repr(raw)[:512]},
+                "proposal": proposal.log_dict() if proposal else {"raw": repr(raw)[:512]},
                 "digest": proposal.digest() if proposal else None,
                 "signals": _signals_as_dict(signals),
                 # Denials are the interesting rows in the log; mark them so the
@@ -386,20 +455,32 @@ class PolicyEnforcementPoint:
             },
         )
 
+        # Ticket creation is outside the audit-write guarantee: the decision
+        # above is already durable, so a broken escalation store degrades to
+        # "denied without a ticket" rather than escaping as an uncaught
+        # OSError out of what should be a total function.
         ticket: Ticket | None = None
         if proposal is not None and decision.reason in ESCALATABLE:
-            ticket = self._escalations.open_ticket(session_id, proposal, decision)
-            self._record(
-                audit_mod.EVENT_ESCALATION,
-                {
-                    "action": "opened",
-                    "ticket_id": ticket.ticket_id,
-                    "session_id": session_id,
-                    "digest": ticket.digest,
-                    "proposal_count": ticket.proposal_count,
-                    "deny_reason": decision.reason,
-                },
-            )
+            try:
+                ticket = self._escalations.open_ticket(session_id, proposal, decision)
+            except OSError as exc:
+                decision = replace(
+                    decision,
+                    detail=decision.detail
+                    + f" [escalation unavailable: {type(exc).__name__}: {exc}]",
+                )
+            else:
+                self._record(
+                    audit_mod.EVENT_ESCALATION,
+                    {
+                        "action": "opened",
+                        "ticket_id": ticket.ticket_id,
+                        "session_id": session_id,
+                        "digest": ticket.digest,
+                        "proposal_count": ticket.proposal_count,
+                        "deny_reason": decision.reason,
+                    },
+                )
         return GateResponse(
             allowed=False,
             error=decision.detail,
@@ -425,7 +506,7 @@ class PolicyEnforcementPoint:
                 "grant_jti": grant.jti,
                 "grant_type": grant.typ,
                 "decision": decision.as_dict(),
-                "proposal": proposal.as_dict(),
+                "proposal": proposal.log_dict(),
                 "digest": proposal.digest(),
                 "signals": _signals_as_dict(signals),
                 # "Authorized but flagged" is the graduated-response middle
@@ -441,8 +522,18 @@ class PolicyEnforcementPoint:
         # refusal — that would be a different lie from the one we are avoiding.
         # The authorization record above is already durable, so the trail still
         # shows what was permitted; what goes missing is how it turned out.
+        sandbox = None
+        if grant.is_oneshot:
+            # A one-shot grant authorizes an exact action *outside* the policy
+            # roots — but the sandbox spec is derived from those roots, so the
+            # approved action would die with EPERM inside the child. Extend
+            # the spec for this execution only, to exactly the approved
+            # paths; the standing spec is untouched.
+            sandbox = self._oneshot_sandbox(proposal)
         try:
-            result = self._executor.run(proposal, dict(decision.obligations))
+            result = self._executor.run(
+                proposal, dict(decision.obligations), sandbox=sandbox
+            )
         except Exception as exc:  # noqa: BLE001 - never lose the execution record
             incomplete = self._record_outcome(
                 {
@@ -487,6 +578,48 @@ class PolicyEnforcementPoint:
             decision=decision,
             audit_seq=record["seq"],
             audit_incomplete=incomplete,
+        )
+
+    def _oneshot_sandbox(self, proposal: ToolProposal) -> Any:
+        """Execution-time spec extension for a human-approved action.
+
+        Only existing directories are added: a not-yet-existing parent would
+        fail the bind on bubblewrap and fail the action in the tool anyway
+        ("the gate will not create directories implicitly"). An approved read
+        gets a read-only binding; anything else gets the approved dirs
+        writable — the operator reviewed these exact bytes, so an approved
+        action that mysteriously fails inside the child is the failure mode
+        being avoided. The extension still covers only the named dirs, and
+        network/signal/process confinement is unchanged.
+        """
+        assert self._executor is not None  # checked before _permit is reached
+        writable: list[Path] = []
+        readable: list[Path] = []
+
+        def _existing_dir(candidate: Path) -> Path | None:
+            return candidate if candidate.is_dir() else None
+
+        if proposal.tool == "fs.read":
+            parent = _existing_dir(Path(proposal.target).parent)
+            if parent is not None:
+                readable.append(parent)
+        elif proposal.tool == "fs.write":
+            parent = _existing_dir(Path(proposal.target).parent)
+            if parent is not None:
+                writable.append(parent)
+        elif proposal.tool == "shell.exec":
+            cwd = proposal.args.get("cwd")
+            if isinstance(cwd, str):
+                parent = _existing_dir(Path(cwd))
+                if parent is not None:
+                    writable.append(parent)
+            for operand in proposal.args.get("argv", [])[1:]:
+                if isinstance(operand, str) and operand.startswith("/"):
+                    parent = _existing_dir(Path(operand).parent)
+                    if parent is not None:
+                        writable.append(parent)
+        return self._executor.sandbox.with_extra_roots(
+            writable=tuple(writable), readable=tuple(readable)
         )
 
     def _record_outcome(self, body: dict[str, Any]) -> bool:

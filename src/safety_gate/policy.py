@@ -17,6 +17,8 @@ Policy alone never authorizes anything.
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,20 @@ DEFAULT_SESSION_TTL = 900
 DEFAULT_ESCALATION_TTL = 300
 MAX_SESSION_TTL = 3600
 MAX_ESCALATION_TTL = 900
+
+_VERSION_SUFFIX = re.compile(r"[\d.]+$")
+
+
+def strip_version_suffix(name: str) -> str:
+    """`python3.11` -> `python`. Shared by the loader and the PDP's
+    escalation floor so the two can never disagree about what counts as an
+    interpreter: a name the loader accepts but the floor refuses (or vice
+    versa) is a reviewability hole either way."""
+    return _VERSION_SUFFIX.sub("", name)
+
+
+def is_interpreter_binary(name: str) -> bool:
+    return name in INTERPRETER_BINARIES or strip_version_suffix(name) in INTERPRETER_BINARIES
 
 
 class PolicyError(Exception):
@@ -191,6 +207,33 @@ def _positive_int(raw: Any, where: str, maximum: int | None = None) -> int:
     return raw
 
 
+def _check_case(path: Path, where: str) -> None:
+    """Refuse a configured path whose case does not match the filesystem.
+
+    Matching is case-sensitive; macOS filesystems usually are not. A root
+    written `/Srv/Work` when the disk says `/srv/work` can therefore never
+    match — fail-closed, but silently useless, and the operator's mental
+    model ("this rule covers the workspace") is wrong in the one direction
+    that matters. Catch it at load, where the fix is one edit. Skipped when
+    the parent cannot be listed: a not-yet-existing path fails closed at
+    match time anyway.
+    """
+    try:
+        entries = os.listdir(path.parent)
+    except OSError:
+        return
+    if path.name not in entries and path.name.casefold() in (
+        e.casefold() for e in entries
+    ):
+        actual = next(e for e in entries if e.casefold() == path.name.casefold())
+        raise PolicyError(
+            f"{where}: {str(path)!r} differs in case from the on-disk "
+            f"{str(path.parent / actual)!r} — path matching is case-sensitive "
+            "and this entry would never match. Write it exactly as the "
+            "filesystem reports it."
+        )
+
+
 def _parse_rule(raw: Any, index: int) -> Rule:
     where = f"rules[{index}]"
     if not isinstance(raw, dict):
@@ -211,11 +254,15 @@ def _parse_rule(raw: Any, index: int) -> Rule:
         )
 
     target = TargetMatcher.from_dict(raw.get("target"), f"{where}.target")
+    for root in target.under:
+        _check_case(root, f"{where}.target.under")
+    for binary in target.exact:
+        _check_case(Path(binary), f"{where}.target.exact")
 
     if tool == "shell.exec":
         for binary in sorted(target.exact):
             name = Path(binary).name
-            if name in INTERPRETER_BINARIES:
+            if is_interpreter_binary(name):
                 raise PolicyError(
                     f"{where}.target: {binary!r} is a general-purpose "
                     "interpreter. Allowlisting it grants every other binary on "

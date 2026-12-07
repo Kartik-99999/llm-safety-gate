@@ -217,3 +217,36 @@ def test_record_helper_wraps_failures_in_one_exception_type(harness):
     _break_log(harness, RuntimeError("disk gremlins"))
     with pytest.raises(AuditWriteFailure, match="disk gremlins"):
         harness.gate._record("decision", {"x": 1})
+
+
+def test_an_oversized_proposal_is_refused_before_authentication(harness):
+    """A 2MB 'proposal' must not be parsed, normalized, digested or logged
+    in full: refused as malformed, with no ticket and no policy evaluation."""
+    from safety_gate.decision import DenyReason
+
+    token = harness.session_token()
+    big = {"tool": "fs.read", "target": "/x", "args": {"pad": "y" * (2 * 1024 * 1024)}}
+    response = harness.gate.dispatch(big, token)
+    assert not response.allowed
+    assert response.decision.reason == DenyReason.MALFORMED_PROPOSAL.value
+    assert "exceeds" in response.decision.detail
+    assert response.ticket is None
+    # The log records the refusal, not the megabytes.
+    assert harness.audit.path.stat().st_size < 1024 * 1024
+
+
+def test_a_denial_without_a_working_ticket_store_still_refuses(harness):
+    """The decision record is already durable when the ticket store fails,
+    so dispatch degrades to 'denied without a ticket' instead of raising."""
+    import shutil
+
+    shutil.rmtree(harness.escalations.dir)
+    token = harness.session_token()
+    response = harness.gate.dispatch(
+        {"tool": "fs.read", "target": str(harness.outside / "secret.txt")}, token
+    )
+    assert not response.allowed
+    assert response.ticket is None
+    assert "escalation unavailable" in response.decision.detail
+    decisions = [r for r in harness.audit.records() if r["event"] == "decision"]
+    assert len(decisions) == 1
