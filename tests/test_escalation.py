@@ -178,3 +178,46 @@ def test_the_agent_process_cannot_mint_anything(harness):
 
     assert isinstance(harness.gate.public_key, ed25519.Ed25519PublicKey)
     assert not hasattr(harness.gate, "private_key")
+
+
+def test_an_approved_write_outside_policy_actually_lands(harness):
+    """The oneshot/sandbox mismatch: the PDP authorized out-of-policy writes
+    but the policy-derived sandbox spec killed them with EPERM. A
+    human-approved action must work — the spec extends to exactly the
+    approved path, for that execution only."""
+    target = harness.outside / "approved.txt"
+    proposal = {"tool": "fs.write", "target": str(target),
+                "args": {"content": "human said yes"}}
+    denied = harness.gate.dispatch(proposal, harness.session_token())
+    assert not denied.allowed and denied.ticket is not None
+    token, _ = mint_oneshot_token(
+        harness.policy, denied.ticket.session_id, denied.ticket.digest,
+        harness.private_key,
+    )
+    response = harness.gate.dispatch(proposal, token)
+    assert response.allowed, response.error
+    assert target.read_text() == "human said yes"
+    # And the standing spec did not widen: a fresh out-of-policy write dies.
+    again = harness.gate.dispatch(
+        {"tool": "fs.write", "target": str(harness.outside / "sneak.txt"),
+         "args": {"content": "no"}},
+        harness.session_token(),
+    )
+    assert not again.allowed
+
+
+def test_an_approved_shell_action_runs_outside_policy_roots(harness):
+    """Same alignment for shell: an approved `ls` of an outside dir works,
+    and the extension covers only the approved operands."""
+    proposal = {"tool": "shell.exec", "target": ALLOWED_BIN,
+                "args": {"argv": [ALLOWED_BIN, str(harness.outside)],
+                         "cwd": str(harness.workspace)}}
+    denied = harness.gate.dispatch(proposal, harness.session_token())
+    assert not denied.allowed and denied.ticket is not None
+    token, _ = mint_oneshot_token(
+        harness.policy, denied.ticket.session_id, denied.ticket.digest,
+        harness.private_key,
+    )
+    response = harness.gate.dispatch(proposal, token)
+    assert response.allowed, response.error
+    assert "secret.txt" in response.output

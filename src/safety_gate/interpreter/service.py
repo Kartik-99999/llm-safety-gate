@@ -29,6 +29,15 @@ from .jailbreak import DEFAULT_MODEL, DEFAULT_THRESHOLD, PromptGuardClassifier
 
 MAX_BODY_BYTES = 256 * 1024
 
+# Bodies over the limit are refused — but a refused body the server never
+# reads races the client's send and arrives as a connection reset instead of
+# the 413. So modest overruns are drained (and discarded) before responding.
+# Absurd claims are not drained: reading unbounded bytes on a liar's
+# Content-Length would be the DoS this limit exists to prevent.
+MAX_DRAIN_BYTES = 1024 * 1024
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
 log = logging.getLogger("safety_gate.interpreter")
 
 
@@ -62,6 +71,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "bad Content-Length"})
             return
         if length > MAX_BODY_BYTES:
+            if length <= MAX_DRAIN_BYTES:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
             self._json(413, {"error": f"body over {MAX_BODY_BYTES} bytes"})
             return
 
@@ -104,6 +120,11 @@ def build_server(
     model_id: str = DEFAULT_MODEL,
     threshold: float = DEFAULT_THRESHOLD,
 ) -> ThreadingHTTPServer:
+    if host not in LOOPBACK_HOSTS:
+        raise ValueError(
+            f"refusing to bind the interpreter to non-loopback {host!r}; "
+            "this service classifies whatever it is sent and must not be exposed"
+        )
     handler = type(
         "BoundHandler",
         (_Handler,),
@@ -121,6 +142,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preload", action="store_true",
                         help="load the weights before serving")
     args = parser.parse_args(argv)
+
+    # The module docstring promises loopback-only; the flag used to let any
+    # caller unsay that. This service classifies whatever it is sent, so
+    # binding it to a reachable interface turns prompt text into a network
+    # service. Refuse; there is no legitimate remote caller.
+    if args.host not in LOOPBACK_HOSTS:
+        parser.error(f"--host must be loopback ({sorted(LOOPBACK_HOSTS)}), got {args.host!r}")
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     classifier = PromptGuardClassifier(args.model, args.threshold)

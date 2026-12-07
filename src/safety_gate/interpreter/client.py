@@ -14,12 +14,23 @@ as the slowest optional component in it.
 from __future__ import annotations
 
 import json
+import math
 import urllib.error
 import urllib.request
 
 from .jailbreak import BENIGN, JAILBREAK, Signal, unavailable
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:8129"
+
+# Flags the jailbreak service is allowed to set. The service is a separate
+# process whose responses are untrusted input: without this, a compromised or
+# buggy service can inject arbitrary flags — including risk flags that mark
+# actions for review, or megabyte strings that bloat the audit log. Unknown,
+# non-string or over-long flags are dropped and the drop is noted in `detail`,
+# while the score and label (validated separately) still stand.
+SERVICE_FLAGS = frozenset({"jailbreak_pattern"})
+MAX_FLAG_LEN = 64
+MAX_MODEL_LEN = 128
 
 # Measured against a warmed DeBERTa service on loopback: ~0.03-0.05s steady
 # state, with a single ~0.9s spike on the first request after an idle period.
@@ -81,11 +92,25 @@ class InterpreterClient:
 
         if label not in (JAILBREAK, BENIGN):
             return unavailable(f"interpreter returned unknown label {label!r}")
+        if not math.isfinite(score):
+            return unavailable(f"interpreter returned non-finite score {score!r}")
+        score = min(max(score, 0.0), 1.0)
+
+        raw_flags = body.get("flags", ())
+        if not isinstance(raw_flags, (list, tuple)):
+            return unavailable("interpreter returned a non-list flags field")
+        flags = tuple(
+            f for f in raw_flags
+            if isinstance(f, str) and len(f) <= MAX_FLAG_LEN and f in SERVICE_FLAGS
+        )
+        dropped = len(raw_flags) - len(flags)
+        detail = f"dropped {dropped} unexpected service flag(s)" if dropped else ""
 
         return Signal(
             score=score,
             label=label,
-            flags=tuple(body.get("flags", ())),
-            model=str(body.get("model", "")),
+            flags=flags,
+            model=str(body.get("model", ""))[:MAX_MODEL_LEN],
             truncated=bool(body.get("truncated", False)),
+            detail=detail,
         )

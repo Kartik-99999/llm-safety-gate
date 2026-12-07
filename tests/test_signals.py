@@ -267,3 +267,19 @@ def test_the_watcher_folds_rate_limit_flags_into_the_lane(harness):
     assert response.allowed, "the rate limiter must never refuse"
     assert "rate_limit_exceeded" in response.decision.flags
     assert watcher.last_rate_verdict.exceeded is True
+
+
+def test_the_rate_limiter_forgets_stale_sessions_before_growing_forever():
+    """Session keys come from unverified token claims — attacker-chosen. The
+    table must stay bounded no matter how many distinct ids arrive."""
+    from safety_gate.interpreter import ratelimit
+    from safety_gate.interpreter.ratelimit import FlagRateLimiter
+
+    limiter = FlagRateLimiter()
+    now = 1_000_000.0
+    for i in range(ratelimit.MAX_TRACKED_SESSIONS + 500):
+        limiter.record(f"attacker-{i}", flagged=True, now=now)
+    assert len(limiter._events) <= ratelimit.MAX_TRACKED_SESSIONS
+    # And it still works for a live session afterwards.
+    verdict = limiter.record("attacker-0", flagged=True, now=now)
+    assert verdict.flagged_count >= 1

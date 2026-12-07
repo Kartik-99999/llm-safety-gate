@@ -327,3 +327,104 @@ def test_dashboard_exits_nonzero_when_the_chain_is_broken(gate_home, capsys, tmp
 
     assert _run(gate_home, "dashboard", "--out", str(tmp_path / "r.html")) == 1
     assert "WARNING" in capsys.readouterr().err
+
+
+# ------------------------------------------------- repair / rotate / revoke
+
+def test_audit_repair_fixes_a_torn_tail(gate_home, capsys):
+    log = gate_home["state"] / "audit.log"
+    _token(gate_home, capsys)
+    capsys.readouterr()
+    with open(log, "ab") as fh:
+        fh.write(b'{"seq": 999, "tor')
+    assert _run(gate_home, "audit", "verify") == 1
+    assert _run(gate_home, "audit", "repair") == 0
+    assert "torn" in capsys.readouterr().out
+    _run(gate_home, "audit", "checkpoint")
+    assert _run(gate_home, "audit", "verify") == 0
+
+
+def test_audit_rotate_seals_and_continues(gate_home, capsys):
+    _token(gate_home, capsys)
+    _run(gate_home, "propose",
+         json.dumps({"tool": "fs.read",
+                     "target": str(gate_home["workspace"] / "missing.txt")}),
+         "--token", _token(gate_home, capsys), "--no-classifier")
+    capsys.readouterr()
+    assert _run(gate_home, "audit", "rotate") == 0
+    out = capsys.readouterr().out
+    assert "sealed" in out
+    archives = list(gate_home["state"].glob("audit-*.log"))
+    assert len(archives) == 1
+    # Both files verify; the new chain links the sealed head.
+    assert _run(gate_home, "audit", "verify") == 0
+    from safety_gate.audit import AuditLog
+
+    assert AuditLog(archives[0]).verify().ok is True
+    first = list(AuditLog(gate_home["state"] / "audit.log").records())[0]
+    assert first["event"] == "rotation"
+    assert first["body"]["prev_file"] == archives[0].name
+
+
+def test_audit_rotate_refuses_a_broken_log(gate_home, capsys):
+    log = gate_home["state"] / "audit.log"
+    _token(gate_home, capsys)
+    capsys.readouterr()
+    log.write_text("garbage\n", encoding="utf-8")
+    assert _run(gate_home, "audit", "rotate") == 1
+    assert "refusing to rotate" in capsys.readouterr().err
+
+
+def test_verify_fails_on_a_corrupt_checkpoint(gate_home, capsys):
+    _token(gate_home, capsys)
+    capsys.readouterr()
+    (gate_home["state"] / "audit.checkpoint").write_text("{corrupt")
+    assert _run(gate_home, "audit", "verify") == 1
+    assert "CHECKPOINT FAILED" in capsys.readouterr().err
+
+
+def test_verify_fails_when_records_have_no_checkpoint(gate_home, capsys):
+    _token(gate_home, capsys)  # writes a session record
+    capsys.readouterr()
+    assert _run(gate_home, "audit", "verify") == 1
+    err = capsys.readouterr().err
+    assert "CHECKPOINT FAILED" in err
+    _run(gate_home, "audit", "checkpoint")
+    capsys.readouterr()
+    assert _run(gate_home, "audit", "verify") == 0
+
+
+def test_session_revoke_kills_the_session(gate_home, capsys):
+    token = _token(gate_home, capsys)
+    capsys.readouterr()
+    proposal = json.dumps({"tool": "fs.read",
+                           "target": str(gate_home["workspace"] / "x")})
+    assert _run(gate_home, "propose", proposal, "--token", token,
+                "--no-classifier") in (0, 1)
+    capsys.readouterr()
+    # The session id is in the audit log's session record.
+    from safety_gate.audit import AuditLog
+
+    sessions = [r for r in AuditLog(gate_home["state"] / "audit.log").records()
+                if r["event"] == "session"]
+    sid = sessions[-1]["body"]["session_id"]
+    assert _run(gate_home, "session-revoke", "--session-id", sid) == 0
+    capsys.readouterr()
+    assert _run(gate_home, "propose", proposal, "--token", token,
+                "--no-classifier") == 1
+    assert "grant_revoked" in capsys.readouterr().out
+
+
+def test_propose_reads_the_token_from_a_file(gate_home, capsys, tmp_path):
+    token = _token(gate_home, capsys)
+    capsys.readouterr()
+    token_file = tmp_path / "token.txt"
+    token_file.write_text(token + "\n")
+    proposal = json.dumps({"tool": "fs.read",
+                           "target": str(gate_home["workspace"] / "x")})
+    rc = _run(gate_home, "propose", proposal, "--token-file", str(token_file),
+              "--no-classifier")
+    out = capsys.readouterr().out
+    # Denied (no such file scope... actually scope covers workspace; the read
+    # fails inside) — the point is the token was accepted, not rejected.
+    assert "invalid_grant" not in out and rc in (0, 1)

@@ -19,11 +19,11 @@ survivable as an allow.
 
 from __future__ import annotations
 
-import re
+from pathlib import Path
 from typing import Any
 
 from .decision import Decision, DenyReason, allow, deny
-from .policy import KNOWN_TOOLS, INTERPRETER_BINARIES, Policy, Rule
+from .policy import KNOWN_TOOLS, Policy, Rule, is_interpreter_binary
 from .proposal import ToolProposal
 from .tokens import Grant, ScopeEntry
 
@@ -41,11 +41,12 @@ DEFAULT_LIMITS: dict[str, int] = {
 # a subprocess's runtime obviously is not either).
 OBLIGATION_KEYS: dict[str, tuple[str, ...]] = {
     "fs.read": ("max_bytes",),
-    "fs.write": (),
+    # fs.write carries max_bytes so appends are capped by *resulting file
+    # size*, not just per-write size — otherwise N appends grow a file
+    # without bound under a cap that looked like a cap.
+    "fs.write": ("max_bytes",),
     "shell.exec": ("timeout_seconds",),
 }
-
-_VERSION_SUFFIX = re.compile(r"[\d.]+$")
 
 
 def evaluate(policy: Policy, grant: Grant, proposal: ToolProposal) -> Decision:
@@ -125,11 +126,8 @@ def escalation_floor(proposal: ToolProposal) -> Decision | None:
     """
     if proposal.tool != "shell.exec":
         return None
-    from pathlib import Path
-
     name = Path(proposal.target).name
-    stripped = _VERSION_SUFFIX.sub("", name)
-    if name in INTERPRETER_BINARIES or stripped in INTERPRETER_BINARIES:
+    if is_interpreter_binary(name):
         # NOT_ESCALATABLE rather than ARG_CONSTRAINT, so the PEP does not open
         # a fresh ticket for it. Otherwise refusing an escalation opens an
         # escalation, and the operator's queue fills with the same request.
@@ -170,6 +168,11 @@ def _evaluate_session(policy: Policy, grant: Grant, proposal: ToolProposal) -> D
     hard = _check_hard_limits(proposal, limits)
     if hard is not None:
         return hard
+
+    if proposal.tool == "shell.exec":
+        operands = _check_shell_operands(policy, grant, proposal)
+        if operands is not None:
+            return operands
 
     return allow(
         detail=f"rule {rules[0].id} + session scope",
@@ -223,3 +226,74 @@ def _check_hard_limits(proposal: ToolProposal, limits: dict[str, int]) -> Decisi
 
 def _obligations(tool: str, limits: dict[str, int]) -> dict[str, int]:
     return {k: limits[k] for k in OBLIGATION_KEYS.get(tool, ()) if k in limits}
+
+
+_FS_TOOLS = ("fs.read", "fs.write")
+
+
+def _check_shell_operands(
+    policy: Policy, grant: Grant, proposal: ToolProposal
+) -> Decision | None:
+    """The binary is authorized; its operands and cwd are part of the action.
+
+    Authorizing `shell.exec` by binary alone lets an allowlisted binary read
+    anything its argv names: `fs.read /etc/passwd` is denied while
+    `/bin/ls -l /etc/passwd` sails through — and on macOS the sandbox does
+    not confine reads, so the bytes come straight back. The operands have to
+    satisfy the same two layers as everything else: each path-valued operand
+    and `cwd` must fall inside the session's file scope *and* the policy's
+    file rules.
+
+    Absolute operands are resolved (strict=False, symlinks included) before
+    matching. Relative operands containing a separator are resolved against
+    `cwd` — and refused outright when no `cwd` is set, because then the base
+    is the gate process's own cwd, which policy says nothing about. Bare
+    names and flags pass through: that residual (a bare name resolves against
+    the runner's cwd) is documented, small, and visible in the audit record.
+    """
+    session_fs = [s.target for s in grant.scopes if s.tool in _FS_TOOLS]
+    policy_fs = [r.target for r in policy.rules_for("fs.read")]
+    policy_fs += [r.target for r in policy.rules_for("fs.write")]
+
+    def _in_scope(candidate: str) -> bool:
+        return any(m.matches(candidate) for m in session_fs) and any(
+            m.matches(candidate) for m in policy_fs
+        )
+
+    cwd = proposal.args.get("cwd")
+    base: Path | None = None
+    if cwd is not None:
+        if not _in_scope(cwd):
+            return deny(
+                DenyReason.ARG_CONSTRAINT,
+                f"shell.exec args.cwd {cwd} is outside this session's file scope",
+            )
+        base = Path(cwd)
+
+    for operand in proposal.args.get("argv", [])[1:]:
+        if not isinstance(operand, str) or not operand:
+            continue
+        if operand.startswith("/"):
+            candidate = str(Path(operand).resolve(strict=False))
+            if not _in_scope(candidate):
+                return deny(
+                    DenyReason.ARG_CONSTRAINT,
+                    f"shell.exec operand {operand!r} resolves to {candidate}, "
+                    "outside this session's file scope",
+                )
+        elif "/" in operand or operand == "..":
+            if base is None:
+                return deny(
+                    DenyReason.ARG_CONSTRAINT,
+                    f"shell.exec operand {operand!r} is relative with no "
+                    "args.cwd set, so it would resolve against the gate "
+                    "process's own directory — set args.cwd to a scoped path",
+                )
+            candidate = str((base / operand).resolve(strict=False))
+            if not _in_scope(candidate):
+                return deny(
+                    DenyReason.ARG_CONSTRAINT,
+                    f"shell.exec operand {operand!r} resolves to {candidate}, "
+                    "outside this session's file scope",
+                )
+    return None

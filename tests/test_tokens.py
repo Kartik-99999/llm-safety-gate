@@ -15,6 +15,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from safety_gate.decision import DenyReason
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.policy import TargetMatcher
 from safety_gate.tokens import (
@@ -200,3 +201,78 @@ def test_spend_ledger_is_single_use(tmp_path):
 def test_private_key_is_not_world_readable(tmp_path):
     priv, _ = ensure_keypair(tmp_path / "k")
     assert (Path(priv).stat().st_mode & 0o777) == 0o600
+
+
+# ---------------------------------------------------------------- revocation
+
+def test_a_revoked_session_is_refused(harness):
+    from safety_gate.tokens import verify_token
+
+    token = harness.session_token()
+    before = harness.gate.dispatch(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
+    )
+    assert before.allowed
+    # The session id is inside the verified grant; revoke by what the CLI knows.
+    grant = verify_token(token, harness.gate.public_key)
+    harness.revocations.revoke_session(grant.session_id)
+    after = harness.gate.dispatch(
+        {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}, token
+    )
+    assert not after.allowed
+    assert after.decision.reason == DenyReason.GRANT_REVOKED.value
+    # And the refusal is logged, like every other denial.
+    decisions = [r for r in harness.audit.records() if r["event"] == "decision"]
+    assert decisions[-1]["body"]["decision"]["reason"] == DenyReason.GRANT_REVOKED.value
+
+
+def test_revoking_one_grant_leaves_the_session_working(harness):
+    from safety_gate.tokens import mint_session_token, verify_token
+    from safety_gate.policy import TargetMatcher
+    from safety_gate.tokens import ScopeEntry
+
+    scopes = [ScopeEntry("fs.read", TargetMatcher(under=(harness.workspace,)))]
+    token_a, _ = mint_session_token(harness.policy, scopes, harness.private_key)
+    token_b, _ = mint_session_token(harness.policy, scopes, harness.private_key)
+    grant_a = verify_token(token_a, harness.gate.public_key)
+    harness.revocations.revoke_grant(grant_a.jti)
+    proposal = {"tool": "fs.read", "target": str(harness.workspace / "notes.txt")}
+    assert not harness.gate.dispatch(proposal, token_a).allowed
+    assert harness.gate.dispatch(proposal, token_b).allowed
+
+
+def test_revoking_a_session_kills_its_oneshot_too(harness):
+    from safety_gate.tokens import mint_oneshot_token, verify_token
+
+    token = harness.session_token()
+    grant = verify_token(token, harness.gate.public_key)
+    proposal = {"tool": "fs.read", "target": str(harness.outside / "secret.txt")}
+    denied = harness.gate.dispatch(proposal, token)
+    assert denied.ticket is not None
+    oneshot, _ = mint_oneshot_token(
+        harness.policy, grant.session_id, denied.ticket.digest, harness.private_key
+    )
+    harness.revocations.revoke_session(grant.session_id)
+    retry = harness.gate.dispatch(proposal, oneshot)
+    assert not retry.allowed
+    assert retry.decision.reason == DenyReason.GRANT_REVOKED.value
+
+
+def test_revocation_is_idempotent_and_empty_by_default(tmp_path):
+    from safety_gate.tokens import RevocationList
+
+    revoked = RevocationList(tmp_path / "revoked")
+    assert revoked.revoked("sess", "jti") is False
+    revoked.revoke_session("sess")
+    revoked.revoke_session("sess")
+    assert revoked.revoked("sess", "anything") is True
+    assert revoked.revoked("other", "anything") is False
+
+
+def test_the_ledger_and_revocation_files_are_not_world_readable(tmp_path):
+    from safety_gate.tokens import RevocationList
+
+    ledger = SpendLedger(tmp_path / "spent")
+    revoked = RevocationList(tmp_path / "revoked")
+    assert (ledger.path.stat().st_mode & 0o777) == 0o600
+    assert (revoked.path.stat().st_mode & 0o777) == 0o600

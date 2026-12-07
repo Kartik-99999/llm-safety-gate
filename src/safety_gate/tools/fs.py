@@ -17,12 +17,36 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat as stat_mod
 from pathlib import Path
 
 from ..proposal import ToolProposal
 from . import ToolResult
 
 DEFAULT_MAX_BYTES = 1_048_576
+
+
+def _single_link(fd: int, path: Path) -> ToolResult | None:
+    """Refuse an fd whose inode has more than one link.
+
+    The normalize-time link check closes the steady state; this closes the
+    swap window — a hardlink planted between the check and the open. Checked
+    on the fd itself (`fstat`), so there is no name left to race on.
+    """
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        return ToolResult(ok=False, error=f"cannot stat {path}: {exc}",
+                          summary={"target": str(path), "errno": exc.errno})
+
+    if not stat_mod.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+        return ToolResult(
+            ok=False,
+            error=f"refusing {path}: {st.st_nlink} hardlinks — a link to an "
+                  "outside inode would bypass path checks",
+            summary={"target": str(path), "nlink": st.st_nlink},
+        )
+    return None
 
 
 def read(proposal: ToolProposal, obligations: dict[str, int]) -> ToolResult:
@@ -34,6 +58,11 @@ def read(proposal: ToolProposal, obligations: dict[str, int]) -> ToolResult:
     except OSError as exc:
         return ToolResult(ok=False, error=f"cannot open {path}: {exc}",
                           summary={"target": str(path), "errno": exc.errno})
+
+    refused = _single_link(fd, path)
+    if refused is not None:
+        os.close(fd)
+        return refused
 
     try:
         with os.fdopen(fd, "rb") as fh:
@@ -68,6 +97,7 @@ def write(proposal: ToolProposal, obligations: dict[str, int]) -> ToolResult:
     content: str = proposal.args["content"]
     mode: str = proposal.args.get("mode", "overwrite")
     data = content.encode("utf-8")
+    cap = int(obligations.get("max_bytes", DEFAULT_MAX_BYTES))
 
     if not path.parent.is_dir():
         # Not creating parents on the model's say-so. Bringing a new directory
@@ -89,6 +119,31 @@ def write(proposal: ToolProposal, obligations: dict[str, int]) -> ToolResult:
     except OSError as exc:
         return ToolResult(ok=False, error=f"cannot open {path} for writing: {exc}",
                           summary={"target": str(path), "errno": exc.errno})
+
+    refused = _single_link(fd, path)
+    if refused is not None:
+        os.close(fd)
+        return refused
+
+    if mode == "append":
+        # max_bytes caps the *resulting file*, not the single write: the PDP
+        # can only see this proposal's bytes, so without this check N small
+        # appends grow a file without bound. Sized from the open fd.
+        try:
+            existing = os.fstat(fd).st_size
+        except OSError as exc:
+            os.close(fd)
+            return ToolResult(ok=False, error=f"cannot stat {path}: {exc}",
+                              summary={"target": str(path), "errno": exc.errno})
+        if existing + len(data) > cap:
+            os.close(fd)
+            return ToolResult(
+                ok=False,
+                error=f"append of {len(data)} bytes to a {existing}-byte file "
+                      f"would exceed max_bytes={cap}",
+                summary={"target": str(path), "existing_bytes": existing,
+                         "max_bytes": cap},
+            )
 
     try:
         with os.fdopen(fd, "ab" if mode == "append" else "wb") as fh:

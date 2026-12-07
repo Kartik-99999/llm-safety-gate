@@ -135,18 +135,37 @@ def test_checkpoint_round_trips(tmp_path, log, keys):
     assert store.load() == original
 
 
-def test_a_missing_checkpoint_is_honest_about_what_that_means(tmp_path, log, keys):
+def test_a_missing_checkpoint_over_records_fails_closed(tmp_path, log, keys):
+    """Deleting the checkpoint file must not silently blind truncation
+    detection while verify keeps passing. Records with no attestation fail;
+    the fix is to attest them, not to look away."""
     _, public = keys
     assert CheckpointStore(tmp_path / "absent").load() is None
     result = verify_checkpoint(log, None, public)
-    assert result.ok is True
+    assert result.ok is False
     assert "tail truncation undetectable" in result.detail
+    assert "audit checkpoint" in result.detail
 
 
-def test_a_corrupt_checkpoint_file_reads_as_absent(tmp_path):
+def test_an_empty_log_verifies_without_a_checkpoint(tmp_path, keys):
+    """The one log with nothing to attest: zero records, zero exposure."""
+    _, public = keys
+    empty = AuditLog(tmp_path / "empty.log")
+    result = verify_checkpoint(empty, None, public)
+    assert result.ok is True
+    assert "nothing to attest" in result.detail
+
+
+def test_a_corrupt_checkpoint_file_is_an_error_not_an_absence(tmp_path):
+    """A mangled checkpoint must fail loudly. Reading it as "absent" would
+    let an attacker downgrade a signed attestation to no attestation with
+    one file edit — and the old code then reported that as ok."""
+    from safety_gate.audit import CheckpointError
+
     path = tmp_path / "cp"
     path.write_text("{not json")
-    assert CheckpointStore(path).load() is None
+    with pytest.raises(CheckpointError):
+        CheckpointStore(path).load()
 
 
 def test_refuses_to_checkpoint_an_empty_log(tmp_path, keys):
@@ -183,3 +202,58 @@ def test_truncating_only_unattested_records_is_still_undetectable(log, keys):
     assert log.verify().ok is True
     result = verify_checkpoint(log, checkpoint, public)
     assert result.ok is True, "this gap is real and is not claimed to be closed"
+
+
+# ------------------------------------------------------------- rotation
+
+def test_rotate_seals_and_continues_the_chain(tmp_path, keys):
+    """Rotation archives under a fresh signature and starts a new chain
+    linked to the sealed head. Both files verify independently."""
+    import json as _json
+
+    from safety_gate.audit import EVENT_ROTATION, AuditLog
+
+    private, _ = keys
+    log = AuditLog(tmp_path / "audit.log")
+    for i in range(4):
+        log.append("decision", {"n": i})
+    checkpoint = sign_head(log, private)
+    archive = tmp_path / "audit-old.log"
+    record = log.rotate(archive, checkpoint)
+
+    assert record["event"] == EVENT_ROTATION
+    assert record["seq"] == 1
+    assert record["body"]["prev_seq"] == 4
+    assert record["body"]["checkpoint"]["signature"] == checkpoint.signature
+
+    assert log.verify().ok is True
+    assert AuditLog(archive).verify().ok is True
+    assert log.append("decision", {"n": "new"})["seq"] == 2
+
+
+def test_rotate_refuses_a_stale_checkpoint(tmp_path, keys):
+    """Sealing under a signature that does not match the head would be
+    self-service truncation with paperwork."""
+    from safety_gate.audit import AuditLog
+
+    private, _ = keys
+    log = AuditLog(tmp_path / "audit.log")
+    for i in range(3):
+        log.append("decision", {"n": i})
+    stale = sign_head(log, private)
+    log.append("decision", {"n": "after"})
+    with pytest.raises(ValueError, match="does not match the log head"):
+        log.rotate(tmp_path / "arch.log", stale)
+    assert log.verify().ok is True  # untouched
+
+
+def test_rotate_refuses_an_empty_log(tmp_path, keys):
+    from safety_gate.audit import AuditLog
+
+    private, _ = keys
+    other = AuditLog(tmp_path / "other.log")
+    other.append("decision", {"n": 1})
+    foreign = sign_head(other, private)
+    log = AuditLog(tmp_path / "audit.log")
+    with pytest.raises(ValueError, match="refusing to rotate an empty log"):
+        log.rotate(tmp_path / "arch.log", foreign)

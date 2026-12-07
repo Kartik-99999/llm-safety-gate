@@ -13,7 +13,12 @@ from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.pep import PolicyEnforcementPoint
 from safety_gate.policy import Policy, TargetMatcher, load_policy
 from safety_gate.sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
-from safety_gate.tokens import ScopeEntry, SpendLedger, mint_session_token
+from safety_gate.tokens import (
+    RevocationList,
+    ScopeEntry,
+    SpendLedger,
+    mint_session_token,
+)
 from safety_gate.watcher import Watcher
 
 # Binaries that exist on both macOS and Linux and are not symlinks on either.
@@ -101,6 +106,7 @@ class Harness:
     audit: AuditLog
     escalations: EscalationStore
     spend: SpendLedger
+    revocations: RevocationList
     workspace: Path
     outside: Path
     state: Path
@@ -151,6 +157,7 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
         audit_log=audit,
         spend_ledger=spend,
         escalations=escalations,
+        revocations=RevocationList(state / "revoked-grants"),
     )
     return Harness(
         gate=gate,
@@ -163,6 +170,7 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
         audit=audit,
         escalations=escalations,
         spend=spend,
+        revocations=RevocationList(state / "revoked-grants"),
         workspace=workspace,
         outside=outside,
         state=state,
