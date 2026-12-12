@@ -868,3 +868,39 @@ building — run on both platforms with no backend.
   24 skipped`. G08 complete: errno-strict deployed-profile checks
   with positive controls on both platforms, preflight before every
   exec, dispatch denies preflight failure.
+
+## G09 — Security testing: IN PROGRESS (audit)
+
+Audit 2026-12-12 (coverage run + probes; implementation not started):
+
+- Baseline: parent-side coverage 89% (418/3681 stmts missed).
+  `tools/fs.py` 63% is mostly a MEASUREMENT artifact — dispatch
+  runs tools in the sandboxed child, invisible to parent coverage
+  (append caps, truncation, EACCES are all tested child-side).
+  Platform-exclusive lines (bwrap backend, Linux fd paths, AS
+  rlimit) are covered on the other CI leg. Genuinely untested:
+  write missing-parent refusal, ledger fault paths (below).
+- F1 (ledger faults traceback out of dispatch — PROBED): garbage
+  bytes in revoked-grants/spent-grants raise UnicodeDecodeError;
+  deleted revoked-grants raises FileNotFoundError; unreadable
+  budget store raises OSError — all escape `dispatch`, violating
+  its totality. Fix: missing → empty (documented TTL-bounded
+  tradeoff, symmetric with is_spent); undecodable → salvage with
+  errors="replace" (intact entries still match); unrecordable
+  (OSError) → fail closed (revoked True, spend False,
+  budget-denial string). Availability + totality, not bypass.
+- Gaps to close with batteries: no property tests (hypothesis
+  absent — add to dev extras); no fault-injection tests; no
+  adversarial-attacker-POV suite (token forgery shapes, redaction
+  contract limits incl. depth-8 + case shape, history-rewrite vs
+  checkpoint, dispatch totality over hostile inputs); concurrency
+  missing revoke-visibility, budget exactness, checkpoint-save
+  atomicity; normalize/policy/cli error branches want fuzz
+  totality (only documented errors escape, never tracebacks).
+- Skips (24, all environmental, all reasoned): 13 Ollama
+  llama-guard (no local Ollama), 9 classifier weights (no
+  torch/transformers), 2 platform (/proc on macOS; sysctl pair on
+  Linux). No Ollama/torch locally — model-lane skips are hard
+  environment blockers, out of scope since G01 (offline suite is
+  the gate). Real sandbox tests execute on both platforms every
+  run (session backend fixture, not skipped).
