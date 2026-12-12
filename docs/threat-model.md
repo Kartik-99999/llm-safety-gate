@@ -61,7 +61,10 @@ fuzz batteries (`test_g09_fuzz.py`, `test_g05_semantics.py`) pin totality.
 ### Executable substitution
 Normalize pins `sha256` of the resolved binary; the grant digest binds it;
 exec re-opens and re-hashes; Linux executes the hashed fd. Remainder: a µs
-re-verification window on macOS (`verified-path`, stated in the exec report).
+re-verification window on macOS (`verified-path`, stated in the exec report);
+on both platforms the exec fd pins the inode, not the bytes — a writer to the
+binary swapping content between re-hash and exec is not detected (G11 review
+F9; closers: memfd execution or fs-verity, future work).
 
 ### Filesystem races
 Open-then-verify on the fd (regularity, `nlink == 1`, fd-path reverse

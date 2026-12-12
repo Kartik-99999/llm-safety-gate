@@ -1056,3 +1056,63 @@ probed, implementation not started):
   and `gitleaks-results.sarif` artifacts present via API. G10
   complete: reproducible resolution, pinned CI, five supply-chain
   gates, SBOM per run, no undocumented suppressions.
+
+## G11 — Independent verification + docs: VERIFIED
+
+- Independent review (separate subagent reviewer, file:line
+  evidence): 11 findings, 0 critical/high, 4 medium, 7 low. All 10
+  actionable findings fixed at root cause; F9 stated as a residual
+  (fd pins inode not bytes; memfd/fs-verity closers documented in
+  `tools/shell.py`, threat-model §Executable substitution).
+- Fixes (commit 281a627): F1 `_open_ledger_read` O_NONBLOCK +
+  guard-before-lock with nested finally at all 5 ledger sites
+  (`tokens.py`) — v1 left flock before the guard and Errno-45'd on
+  macOS fifos, caught by the new tests; F2 widened `_refuse` catch
+  (`pep.py`); F3 IsolationError→NOT_ESCALATABLE (`pep.py`); F4
+  assert→explicit raise (`pep.py`); F5 Mapping guard (`pep.py`);
+  F6 mac preflight write-overlap via `_sbpl_write_targets`
+  (`sandbox.py`); F7 comment correction (`sandbox.py`); F8
+  dashboard ValueError catch (`cli.py`); F10 `EXEC_HASH_MAX_BYTES`
+  bound = authorize cap (`tools/shell.py`); F11 ELF/Mach-O magic
+  check at normalize (`normalize.py`); `budgets.py` lock
+  restructure.
+- Regression battery `tests/test_g11_review.py`: 16 tests, each
+  pinning one finding's fix (fifo tests SIGALRM-guarded so a
+  regression errors instead of hanging); F7's explicit-deny
+  discrimination is the only platform-conditional test
+  (sandbox-exec is macOS-only): 16/16 on the macOS legs, 15
+  passed + 1 reasoned skip on the Linux legs (offset by /dev/full,
+  which runs on Linux and skips on macOS — hence uniform 645/25).
+- F11 semantic fallout, migrated with verdicts preserved (no
+  weakened assertions): `test_g05_semantics.py` 4 script targets
+  → real binaries (`shutil.copy(CAT_BIN…)`); `test_g04_fs_races.py`
+  over-limit fixture magic-prefixed (reaches the size check, not
+  F11), substitution test authorizes a cat copy / substitutes a
+  script, which-bytes-ran targets the system binary in place
+  (macOS SIGKILLs copied platform binaries — probed: `cp
+  /bin/cat /tmp/tcat` → Killed: 9, exit 137); `test_g06_resources.py`
+  grandchild test → interpreter-argv shape (target SHELL_BIN, script
+  as argv[1]); `test_isolation.py` likewise.
+- Found while landing: `test_garbage_line_reports_never_raises`
+  counterexample (`garbage=b'\x1c'`) — test-filter bug, not product:
+  `bytes.strip()` is ASCII-only while `records()` skips on
+  `str.strip()` (Unicode), and the test's own comment documents
+  blank-skipping as design. Fix narrows the `assume()` to exactly
+  what the reader skips (undecodable bytes stay in — they must
+  report via the UnicodeDecodeError path, never raise). audit.py
+  untouched by this mission (confirmed via `git diff --name-only`
+  — pre-existing edge, newly explored by hypothesis).
+- Docs: `docs/threat-model.md`, `docs/deployment.md`, `SECURITY.md`,
+  `docs/spec.md` §8 update, `docs/verification-report.md` (method,
+  4-leg tallies, per-goal bug list, §4 findings table, residuals,
+  91/100 rating with rationale).
+- Gates local: `./.venv/bin/python -m pytest -q --no-header -p
+  no:cacheprovider` → 645 passed, 25 skipped (13 Ollama + 9
+  classifier + 3 platform, each reasoned); `ruff check src tests`
+  → All checks passed; `.venv/bin/mypy src/safety_gate` →
+  no issues in 32 files. Exit codes 0 throughout.
+- Run 49009299059 (commit 281a627): 5/5 SUCCESS — Linux 645/25
+  ×2 (3.11: 89.65s, 3.12: 101.72s), macOS 645/25 ×2 (3.11:
+  82.45s, 3.12: 76.82s), supply-chain green. G11 complete: review
+  challenged, findings resolved with regression evidence, docs
+  shipped, CI green, no unresolved critical/high findings.
