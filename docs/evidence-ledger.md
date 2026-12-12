@@ -987,3 +987,33 @@ tolerant scan reader), coverage src 90% with dashboard 100% and
 audited blind spots, real sandbox tests on both platforms every
 run, every skip reasoned and enumerated. No assertions weakened,
 no bypasses, no hidden skips.
+
+## G10 — Supply chain + CI: IN PROGRESS (audit)
+
+Audit 2026-12-12 (read pyproject + ci.yml + pip freeze; tools
+probed, implementation not started):
+
+- E1 (floating resolution): every bound is a floor (`PyJWT>=2.8`,
+  `cryptography>=42`, `PyYAML>=6`, `pytest>=8`, `hypothesis>=6`,
+  `torch>=2.2`, `transformers>=4.40`, `setuptools>=68`). No
+  lockfile; CI resolves fresh each run. Fix: pip-compile lockfile
+  with hashes for `.[dev]` (what CI installs); pyproject floors
+  stay the source of truth.
+- E2 (floating actions): `actions/checkout@v4`,
+  `actions/setup-python@v5`. Fix: pin both to commit SHAs.
+- E3 (floating images): `python:3.11-bookworm`,
+  `python:3.12-bookworm` tags (ci.yml's own comment defers
+  digests to G10). Fix: pin digests via Hub API (docker daemon
+  down locally — digest resolution over HTTPS instead).
+- E4 (no gates): no lint, no type check, no vuln scan, no secret
+  scan, no SBOM. Fix: ruff (0.17.6 local) + mypy (to install)
+  with zero-findings CI jobs; pip-audit (2.9.0 local) on the
+  lockfile; gitleaks (8.30.1 local) full-history scan + CI job;
+  CycloneDX SBOM as a CI artifact (always fresh, never a rotting
+  committed file).
+- E5 (apt unpinned): `bubblewrap git sudo` float. Standard
+  practice, documented: the image digest freezes the Debian
+  snapshot, so names stay unpinned (exact-version pins rot on
+  snapshot moves and add no integrity once the digest pins).
+- Tooling: network OK (pip fetched six-1.17.0); ruff/pip-audit/
+  gitleaks present; mypy + pip-tools + cyclonedx-bom to install.
