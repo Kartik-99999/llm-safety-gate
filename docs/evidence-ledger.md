@@ -705,7 +705,7 @@ Audit 2026-12-12 (code-read; implementation not started):
   ticket 0600, TTL-bounded replay window as the backstop, `hours`
   growth (prior goal).
 
-## G07 — Audit/token integrity: IN PROGRESS (implementation; CI pending)
+## G07 — Audit/token integrity: VERIFIED
 
 - C1 shipped (rollback bind): `attest_head` signs the head AND appends
   an EVENT_CHECKPOINT attestation record; `latest_attestation` picks
@@ -761,3 +761,8 @@ marker, use-before-mint), fixed in the tests.
 
 - Local: `pytest -q` exit 0, `474 passed, 24 skipped` (was 444/24:
   +30 G07). Skips unchanged (22 model + 2 platform).
+- Run 48985266021 (commit 3373e47): 4/4 SUCCESS first try, every
+  job `474 passed, 24 skipped`. G07 complete: rollback bind with
+  fail-closed crash semantics, fsync on every durable write,
+  recheck-before-exec, `keys rotate` ceremony, redaction at the
+  single choke point, authz/execution split in response + CLI.
