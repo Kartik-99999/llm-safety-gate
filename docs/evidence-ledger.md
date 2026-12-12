@@ -662,3 +662,45 @@ ever had (none existed).
   every job `444 passed, 24 skipped`. G06 complete: streaming caps
   with kill, 16MB ceiling, session budgets, rlimits both layers,
   descendant cleanup proven, small bounds closed.
+
+## G07 — Audit/token integrity: IN PROGRESS (audit)
+
+Audit 2026-12-12 (code-read; implementation not started):
+
+- C1 (checkpoint rollback): `CheckpointStore.save` overwrites blindly
+  and nothing binds the file to the log — restoring an older file
+  re-opens truncation below it undetectably. Closable part: the CLI
+  appends a signed attestation RECORD to the log at checkpoint time;
+  verify fails when the file is older than the log's latest
+  attestation. (File+log BOTH rolled back stays undetectable —
+  needs the external anchor, correctly out of scope.)
+- C2 (replay durability): spend/revoke/budget writes flush without
+  fsync; new names without dir fsync. Fix: fsync every durable
+  write, dir-fsync every new name (spend, revoke, budget, ticket
+  save, checkpoint save, rotate's replace, audit-log creation).
+- C3 (revocation race): check-then-use across dispatch (ms window).
+  Fix: recheck immediately before `executor.run`; on revoked, write
+  a superseding DENY record (same digest) and refuse. Residual: µs,
+  documented (holding the lock across execution would be worse).
+- C4 (key rotation): no ceremony exists — the loose-key error
+  prescribes manual `init --force`. Fix: `gate keys rotate` (backup
+  0600, fresh pair, re-attest checkpoint under the new key, audit
+  event with key fingerprints). Works even when the old key is
+  unloadable (backup moves bytes, never parses). Old tokens die by
+  key mismatch (proven); tickets/spend/revoke (key-agnostic ids)
+  survive correctly.
+- C5 (redaction): fs.write 200-char previews + raw reprs + stderr[:512]
+  + argv summaries land verbatim in the log — bearer JWTs writable
+  into logged content. Fix: `redact()` (JWT shape, PEM-private,
+  key=value secrets) at the single `_record` choke point. Tickets
+  stay byte-exact (0600, operator-owned, needed for review —
+  documented tradeoff); `digest()` still binds exact bytes.
+- C6 (authz/execution split): records already separate (decision +
+  outcome), but `GateResponse` has no `ok` — allowed+failed reads as
+  success to the agent (`as_agent_message`) and exits 0 at the CLI.
+  Fix: `ok: bool | None` (None = never ran), EXEC FAILED + rc 1,
+  failure note in the agent message.
+- Reviewed-ok, no change: `repair` semantics (torn-tail-only, refuses
+  else — validated experimentally instead), `records()` streaming,
+  ticket 0600, TTL-bounded replay window as the backstop, `hours`
+  growth (prior goal).
