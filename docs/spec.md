@@ -129,13 +129,16 @@ Decisions recorded when the questions were asked (see also the README):
 Decisions added by the hardening pass (each pinned by tests):
 
 - **Shell operands are in scope.** Authorizing `shell.exec` by binary alone
-  let an allowlisted binary exfiltrate anything its argv named — on macOS,
-  where the sandbox does not confine reads, the bytes came straight back.
-  Absolute operands and `cwd` must now satisfy the same two layers (policy
-  ceiling + session scope) as the target. Relative operands with a
-  separator need a scoped `cwd` to resolve against; without one they are
-  unreviewable and denied. One-shot grants bypass this by design — the
-  operator reviews the exact argv.
+  let an allowlisted binary exfiltrate anything its argv named. Every argv
+  token is now interpreted against a per-command grammar (`schemas.py`):
+  unknown commands and uninterpretable flags deny outright, and each
+  path the grammar finds must satisfy the same two layers (policy
+  ceiling + session scope) as the target — reads against the fs.read
+  side, writes against fs.write. Relative paths (bare names included)
+  need a scoped `cwd` to resolve against; without one they are
+  unreviewable and denied, as is a bare `ls` (which implicitly reads
+  `.`). One-shot grants bypass *scope* matching by design — the operator
+  reviews the exact argv — but never grammar validation.
 - **Checkpoints fail closed.** A missing checkpoint over records, or a
   corrupt checkpoint file, now fails verification instead of reporting
   "ok, advisory". The only log that verifies without a checkpoint is an

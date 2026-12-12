@@ -58,6 +58,7 @@ from .isolation import (
     policy_roots,
     resolve_path,
 )
+from .schemas import shell_operand_paths
 
 SELF_TEST_TIMEOUT = 20
 
@@ -766,8 +767,11 @@ class Sandbox:
         # rest) instead of widening it.
         links: list[Path] = []
         if proposal.tool == "shell.exec":
-            for operand in proposal.args.get("argv", [])[1:]:
-                if isinstance(operand, str) and operand.startswith("/"):
+            operands = shell_operand_paths(
+                proposal.target, proposal.args.get("argv", []),
+                proposal.args.get("cwd"))
+            for operand in operands:
+                if operand.startswith("/"):
                     links.extend(_link_forms(Path(operand)))
         readable = tuple(
             dict.fromkeys((*readable, *(f.parent for f in links)))

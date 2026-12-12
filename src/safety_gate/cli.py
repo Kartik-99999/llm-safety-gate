@@ -381,6 +381,22 @@ def cmd_escalations(args: argparse.Namespace) -> int:
         print(f"cannot approve {ticket.ticket_id}: {floor.detail}", file=sys.stderr)
         return 2
 
+    # ...and no approval can make uninterpretable argv interpretable. The
+    # one-shot path re-validates grammar at use and would let the grant die
+    # unspent; refuse the ceremony instead. (Shape-invalid denials open no
+    # ticket, so this fires only on drift or hand-built tickets — but when
+    # it fires, minting would be a lie.) Checked before the overlap probe
+    # so the refusal names the grammar, not binds derived from garbage.
+    from .pdp import check_shape_only
+
+    ticket_proposal = ToolProposal.from_dict(ticket.proposal)
+    if ticket_proposal.tool == "shell.exec":
+        shape_deny = check_shape_only(ticket_proposal)
+        if shape_deny is not None:
+            print(f"cannot approve {ticket.ticket_id}: {shape_deny.detail}",
+                  file=sys.stderr)
+            return 2
+
     # ...and no approval can route trusted state through untrusted execution.
     # Checked before printing the prompt, so the operator is told no instead
     # of performing an approval ceremony that mints nothing usable — dispatch

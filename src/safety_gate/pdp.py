@@ -25,6 +25,7 @@ from typing import Any
 from .decision import Decision, DenyReason, allow, deny
 from .policy import KNOWN_TOOLS, Policy, Rule, is_interpreter_binary
 from .proposal import ToolProposal
+from .schemas import SCHEMAS, get_schema, validate as validate_shape
 from .tokens import Grant, ScopeEntry
 
 # Applied when neither the policy rule nor the session scope states a limit.
@@ -106,9 +107,23 @@ def _evaluate_oneshot(policy: Policy, grant: Grant, proposal: ToolProposal) -> D
     if hard is not None:
         return hard
 
+    schema_name: str | None = None
+    if proposal.tool == "shell.exec":
+        # Shape without scope: escalation exists to reach beyond policy
+        # roots, so paths are not re-matched here — but the argv must
+        # still be interpretable. An approval for flags the gate cannot
+        # parse is unreviewable no matter who signed it (same principle
+        # as the interpreter floor). NOT_ESCALATABLE, so refusing it
+        # does not open a fresh ticket for the same request.
+        schema_name = Path(proposal.target).name
+        shape_deny = check_shape_only(proposal)
+        if shape_deny is not None:
+            return shape_deny
+
     return allow(
         detail=f"one-shot escalation grant {grant.jti} for digest {actual[:12]}",
         matched_rule="<escalation>",
+        matched_schema=schema_name,
         obligations=_obligations(proposal.tool, limits),
     )
 
@@ -164,33 +179,60 @@ def _evaluate_session(policy: Policy, grant: Grant, proposal: ToolProposal) -> D
             "given it)",
         )
 
-    limits = _effective_limits(proposal.tool, rules, scopes)
-    hard = _check_hard_limits(proposal, limits)
-    if hard is not None:
-        return hard
+    # Layer 3: limits — per rule, not pooled. An action is allowed iff
+    # some SINGLE rule fully covers it (with the session scopes); the
+    # winner is attributed and its limits enforced. Pooling maxima across
+    # rules and attributing rules[0] would let a loose rule's limits ride
+    # a tight rule's name — authorization by one rule, runtime budget
+    # from another. (For threshold limits the allow-set equals the old
+    # max-union — the proof is in the overlap tests — but attribution
+    # and obligations are now truthful.)
+    winner: Rule | None = None
+    for rule in rules:
+        candidate = _rule_limits(proposal.tool, rule, scopes)
+        if _check_hard_limits(proposal, candidate) is None:
+            winner = rule
+            break
+    if winner is None:
+        # Report against the pooled limits, as before, so the denial
+        # message keeps its shape ("write of X bytes exceeds Y").
+        pooled = _effective_limits(proposal.tool, rules, scopes)
+        hard = _check_hard_limits(proposal, pooled)
+        if hard is not None:
+            return hard
+        return deny(
+            DenyReason.INTERNAL_ERROR,
+            "no single rule covers this action's limits",
+        )
+    covering = _covering_scope(proposal, winner, scopes)
 
+    schema_name: str | None = None
     if proposal.tool == "shell.exec":
-        operands = _check_shell_operands(policy, grant, proposal)
-        if operands is not None:
-            return operands
+        semantics = _check_shell_semantics(policy, grant, proposal)
+        if semantics is not None:
+            return semantics
+        schema_name = Path(proposal.target).name
 
     return allow(
-        detail=f"rule {rules[0].id} + session scope",
-        matched_rule=rules[0].id,
-        matched_scope=scopes[0].as_dict(),
-        obligations=_obligations(proposal.tool, limits),
+        detail=f"rule {winner.id} + session scope",
+        matched_rule=winner.id,
+        matched_scope=covering.as_dict(),
+        matched_schema=schema_name,
+        obligations=_obligations(
+            proposal.tool, _pair_limits(proposal.tool, winner, covering)),
     )
 
 
 def _effective_limits(
     tool: str, rules: list[Rule], scopes: list[ScopeEntry]
 ) -> dict[str, int]:
-    """Tightest of (most permissive matching rule) and (most permissive
-    matching scope entry).
+    """Pooled limits across all matching rules and scopes.
 
-    Within a layer the limit is the max: if two rules both match, either one
-    authorizes, so the action is allowed under the more generous. Across layers
-    it is the min: policy is a ceiling and the session grant sits under it.
+    Kept for denial messages only ("write of X bytes exceeds Y" reads the
+    same as before). Decisions and obligations use the winning pair (see
+    `_rule_limits` / `_pair_limits`): pooled maxima are fine for telling
+    the operator how far off they were, but the action must run under the
+    limits of the rule and scope entry that actually authorized it.
     """
     from .policy import ARG_CONSTRAINTS
 
@@ -201,6 +243,61 @@ def _effective_limits(
         scope_ceiling = max(s.args.get(key, rule_ceiling) for s in scopes)
         limits[key] = min(rule_ceiling, scope_ceiling)
     return limits
+
+
+def _rule_limits(
+    tool: str, rule: Rule, scopes: list[ScopeEntry]
+) -> dict[str, int]:
+    """This rule's limits against the loosest matching scope entry.
+
+    Answers "could this rule authorize, with the best scope available".
+    A scope entry silent on a key inherits the rule's value (it does not
+    narrow what it does not mention); across the two layers the min wins.
+    """
+    from .policy import ARG_CONSTRAINTS
+
+    limits: dict[str, int] = {}
+    for key in ARG_CONSTRAINTS[tool]:
+        default = DEFAULT_LIMITS[key]
+        rule_value = rule.args.get(key, default)
+        scope_best = max(s.args.get(key, rule_value) for s in scopes)
+        limits[key] = min(rule_value, scope_best)
+    return limits
+
+
+def _pair_limits(
+    tool: str, rule: Rule, scope: ScopeEntry
+) -> dict[str, int]:
+    """The limits of the authorizing (rule, scope entry) pair.
+
+    Obligations run under these: tightest honest budget — the action was
+    authorized by this pair, so it executes under this pair, not under a
+    pooled maximum no single authorizer stood behind.
+    """
+    from .policy import ARG_CONSTRAINTS
+
+    limits: dict[str, int] = {}
+    for key in ARG_CONSTRAINTS[tool]:
+        default = DEFAULT_LIMITS[key]
+        rule_value = rule.args.get(key, default)
+        limits[key] = min(rule_value, scope.args.get(key, rule_value))
+    return limits
+
+
+def _covering_scope(
+    proposal: ToolProposal, rule: Rule, scopes: list[ScopeEntry]
+) -> ScopeEntry:
+    """First scope entry that jointly covers the proposal with `rule`.
+
+    The winner loop guarantees one exists (it covered under the loosest
+    scope, so some entry covers); the first is attributed. Falls back to
+    scopes[0] only if the guarantee ever breaks — fail-attributed, never
+    fail-open, since the decision was already made.
+    """
+    for scope in scopes:
+        if _check_hard_limits(proposal, _pair_limits(proposal.tool, rule, scope)) is None:
+            return scope
+    return scopes[0]
 
 
 def _check_hard_limits(proposal: ToolProposal, limits: dict[str, int]) -> Decision | None:
@@ -228,72 +325,114 @@ def _obligations(tool: str, limits: dict[str, int]) -> dict[str, int]:
     return {k: limits[k] for k in OBLIGATION_KEYS.get(tool, ()) if k in limits}
 
 
-_FS_TOOLS = ("fs.read", "fs.write")
+def check_shape_only(proposal: ToolProposal):
+    """Grammar without scope: is this argv interpretable at all?
+
+    Shared by the one-shot path (escalation reaches beyond policy roots,
+    so paths are not re-matched — but uninterpretable flags stay denied)
+    and the CLI's approve pre-check (refuse to mint for the uninterpretable
+    rather than minting a grant that dies unspent). Returns a denial or None.
+    Unknown commands and malformed argv are NOT_ESCALATABLE: no approval
+    can make the gate understand them, so no ticket is opened.
+    """
+    command = Path(proposal.target).name
+    schema = get_schema(command)
+    if schema is None:
+        return deny(
+            DenyReason.NOT_ESCALATABLE,
+            f"no command schema for {command!r}: the gate cannot interpret "
+            f"its arguments, so it refuses rather than guessing (known "
+            f"commands: {sorted(SCHEMAS)}; adding one is a reviewed code "
+            "change with adversarial tests, not a policy edit)",
+        )
+    argv = proposal.args.get("argv", [])
+    shape = validate_shape(schema, list(argv[1:]), proposal.args.get("cwd"))
+    if not shape.ok:
+        return deny(DenyReason.NOT_ESCALATABLE, shape.error)
+    return None
 
 
-def _check_shell_operands(
+def _check_shell_semantics(
     policy: Policy, grant: Grant, proposal: ToolProposal
 ) -> Decision | None:
     """The binary is authorized; its operands and cwd are part of the action.
 
     Authorizing `shell.exec` by binary alone lets an allowlisted binary read
-    anything its argv names: `fs.read /etc/passwd` is denied while
-    `/bin/ls -l /etc/passwd` sails through — and on macOS the sandbox does
-    not confine reads, so the bytes come straight back. The operands have to
-    satisfy the same two layers as everything else: each path-valued operand
-    and `cwd` must fall inside the session's file scope *and* the policy's
-    file rules.
+    anything its argv names. The grammar (`schemas`) interprets every token
+    first — unknown commands and uninterpretable argv are denied before any
+    path is even looked at — and then each path the grammar found is matched
+    against the same two layers as everything else, typed by kind: paths the
+    command READS need fs.read session scope plus an fs.read policy rule,
+    paths it WRITES need the fs.write side. A write smuggled through a
+    read-only session fails here even when the names line up.
 
-    Absolute operands are resolved (strict=False, symlinks included) before
-    matching. Relative operands containing a separator are resolved against
-    `cwd` — and refused outright when no `cwd` is set, because then the base
-    is the gate process's own cwd, which policy says nothing about. Bare
-    names and flags pass through: that residual (a bare name resolves against
-    the runner's cwd) is documented, small, and visible in the audit record.
+    Scope failures are ARG_CONSTRAINT (a human can approve the paths —
+    that is what escalation is for); shape failures are NOT_ESCALATABLE
+    (no approval can make flags interpretable).
     """
-    session_fs = [s.target for s in grant.scopes if s.tool in _FS_TOOLS]
-    policy_fs = [r.target for r in policy.rules_for("fs.read")]
-    policy_fs += [r.target for r in policy.rules_for("fs.write")]
+    shape_deny = check_shape_only(proposal)
+    if shape_deny is not None:
+        return shape_deny
 
-    def _in_scope(candidate: str) -> bool:
-        return any(m.matches(candidate) for m in session_fs) and any(
-            m.matches(candidate) for m in policy_fs
+    schema = get_schema(Path(proposal.target).name)
+    assert schema is not None  # check_shape_only just proved it exists
+    shape = validate_shape(
+        schema, list(proposal.args.get("argv", [])[1:]),
+        proposal.args.get("cwd"))
+    assert shape.ok  # same — validated above; this re-reads the paths
+
+    session_read = [s.target for s in grant.scopes if s.tool == "fs.read"]
+    session_write = [s.target for s in grant.scopes if s.tool == "fs.write"]
+    policy_read = [r.target for r in policy.rules_for("fs.read")]
+    policy_write = [r.target for r in policy.rules_for("fs.write")]
+
+    def _in_scope(candidate: str, session: list, rules: list) -> bool:
+        return any(m.matches(candidate) for m in session) and any(
+            m.matches(candidate) for m in rules
         )
 
     cwd = proposal.args.get("cwd")
     base: Path | None = None
     if cwd is not None:
-        if not _in_scope(cwd):
+        # The sandbox binds the cwd, so it must be scoped even when the
+        # action's own operands never touch it. Union of kinds: the cwd is
+        # a base, not itself a read or a write.
+        if not _in_scope(cwd, session_read + session_write,
+                         policy_read + policy_write):
             return deny(
                 DenyReason.ARG_CONSTRAINT,
                 f"shell.exec args.cwd {cwd} is outside this session's file scope",
             )
         base = Path(cwd)
 
-    for operand in proposal.args.get("argv", [])[1:]:
-        if not isinstance(operand, str) or not operand:
-            continue
-        if operand.startswith("/"):
-            candidate = str(Path(operand).resolve(strict=False))
-            if not _in_scope(candidate):
-                return deny(
-                    DenyReason.ARG_CONSTRAINT,
-                    f"shell.exec operand {operand!r} resolves to {candidate}, "
-                    "outside this session's file scope",
-                )
-        elif "/" in operand or operand == "..":
-            if base is None:
-                return deny(
-                    DenyReason.ARG_CONSTRAINT,
-                    f"shell.exec operand {operand!r} is relative with no "
-                    "args.cwd set, so it would resolve against the gate "
-                    "process's own directory — set args.cwd to a scoped path",
-                )
-            candidate = str((base / operand).resolve(strict=False))
-            if not _in_scope(candidate):
-                return deny(
-                    DenyReason.ARG_CONSTRAINT,
-                    f"shell.exec operand {operand!r} resolves to {candidate}, "
-                    "outside this session's file scope",
-                )
+    for operand in shape.read_paths:
+        candidate = _resolve_operand(operand, base)
+        if not _in_scope(candidate, session_read, policy_read):
+            return deny(
+                DenyReason.ARG_CONSTRAINT,
+                f"shell.exec operand {operand!r} resolves to {candidate}, "
+                "outside this session's file scope",
+            )
+    for operand in shape.write_paths:
+        candidate = _resolve_operand(operand, base)
+        if not _in_scope(candidate, session_write, policy_write):
+            return deny(
+                DenyReason.ARG_CONSTRAINT,
+                f"shell.exec operand {operand!r} resolves to {candidate}, "
+                "outside this session's write scope",
+            )
     return None
+
+
+def _resolve_operand(operand: str, base: Path | None) -> str:
+    """Resolve one grammar-found path the way the binary will see it.
+
+    Absolute paths resolve directly; relative ones (bare names included)
+    resolve against the pinned cwd. `base` is None only when there are no
+    relative paths — the grammar enforces that — so the assert documents
+    an invariant rather than handling input.
+    """
+    if operand.startswith("/"):
+        return str(Path(operand).resolve(strict=False))
+    assert base is not None, "relative operand without a pinned cwd"
+    return str((base / operand).resolve(strict=False))

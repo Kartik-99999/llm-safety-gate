@@ -82,6 +82,11 @@ class Decision:
     detail: str = ""
     matched_rule: str | None = None
     matched_scope: dict[str, Any] | None = None
+    # The command grammar that interpreted this shell action's argv (G05),
+    # e.g. "ls". None for non-shell actions and for denials that never
+    # reached grammar validation. The audit record needs it: "which
+    # grammar authorized this" is otherwise unanswerable six months later.
+    matched_schema: str | None = None
     obligations: dict[str, int] = field(default_factory=dict)
     flags: tuple[str, ...] = field(default_factory=tuple)
 
@@ -105,6 +110,7 @@ class Decision:
             "detail": self.detail,
             "matched_rule": self.matched_rule,
             "matched_scope": self.matched_scope,
+            "matched_schema": self.matched_schema,
             "obligations": dict(self.obligations),
             "flags": list(self.flags),
         }

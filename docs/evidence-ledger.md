@@ -473,3 +473,84 @@ Audit of `_check_shell_operands` (`pdp.py:234-299`) + `_effective_limits`
   argv against the schema (no unchecked tails), cwd pinned + checked,
   unknown binary/flag → deny. One-shot path reuses the same
   validator (escalation must not bypass semantics).
+
+## G05 — Semantic tool authorization: IN PROGRESS (implementation complete, CI pending)
+
+A1 proven first: 4 tests written against the old heuristic failed with
+the gate ALLOWING `--data=/outside/secret` (unknown long),
+`-I/outside` (glued short), the narrowing shape, and `--color=` escape
+through full dispatch — then the implementation turned them green.
+
+What shipped (`src/safety_gate/schemas.py`, new, stdlib-only leaf):
+
+- Per-command grammars for ls, wc, date, cat: typed flags (boolean /
+  enum / read_path / write_path / opaque-string), typed positionals,
+  arity bounds. The validator consumes EVERY token (combined shorts,
+  `--long value`, `--long=value`, `-s value`, `-svalue`, `--`
+  terminator) — no unchecked tails. No long abbreviations, no value
+  for boolean flags, flag-looking values consumed getopt-faithfully.
+- A1 closed: unknown flags deny (the `--data=` class); enum values
+  reject smuggled paths (`--color=/outside/x` violates the enum);
+  `-I` is correctly a glob pattern (a precision test pins `-I/out`
+  ALLOWED — understanding, not slash-nuking).
+- A2 closed: paths split read vs write; reads match fs.read scopes +
+  rules, writes the fs.write side. No shipped command writes yet, so
+  a `touch`-shaped test schema + monkeypatched table proves the kind
+  split at the PDP (write under read-only scope denies "write scope").
+- A3 closed: bare names resolve against the pinned cwd and are
+  scope-checked; relative-without-cwd denies; bare `ls` models its
+  implicit `.` read (denies without cwd, checks it with one). `date`
+  bare needs no cwd (reads nothing) — the schema knows the difference.
+- A4: analyzed, then fixed where real. The max-union allow-set was
+  PROVEN equivalent to per-pair covering for threshold limits (v ≤
+  min(max_r, max_s) ⟺ ∃ pair; recorded here as the proof), so the
+  decision was sound — but attribution lied (rules[0]) and obligations
+  spent pooled maxima (a 5s-rule action ran with the 60s budget: a
+  real runtime expansion). Session evaluation is now a per-rule
+  winner loop: first fully-covering rule attributed, covering scope
+  attributed, obligations from the winning pair. Overlap tests pin
+  attribution both sides + winner obligations + pooled denial text.
+  No per-rule schemas (basename lookup, rule-independent) — mixing
+  across rules is impossible by construction.
+- A5 closed: unknown binary/flag → deny; `--help`/`--version` included
+  as audited booleans; date is the audited intersection (-u, -R,
+  +FORMAT): -s excluded (sets the clock), -f excluded (FILE on GNU,
+  FORMAT on BSD — cannot be typed once), -d/-j/--date excluded.
+- Date `-R` verified on both platforms (macOS probe + GNU manual
+  knowledge); `--version` included though BSD errors on it
+  (allowed-but-failed is the honest shape).
+- Reason mapping: shape failures → NOT_ESCALATABLE (no ticket — no
+  approval can interpret flags); scope failures → ARG_CONSTRAINT
+  (ticket — paths are approvable). One-shot runs shape-without-scope
+  (escalation's purpose IS out-of-scope paths; uninterpretable argv
+  still dies at use, ticketless). CLI approve pre-checks shape
+  (before the overlap probe, so refusals name the grammar).
+- Bind unification (found during implementation): `oneshot_roots` and
+  `for_action` link-parents used the same pre-G05 absolute-token
+  heuristic — over-binding patterns (`-I /outside/x` bound /outside)
+  and missing equals-form paths. Both now consume
+  `schemas.shell_operand_paths` (grammar paths; heuristic fallback
+  only under a bypassed PDP). Implicit-cwd reads excluded (cwd is
+  bound directly; binding its parent would widen one-shots).
+- `Decision.matched_schema` added (all constructions go through
+  keyword helpers — safe); audit now answers "which grammar".
+- A6 + spec staleness fixed with the rewrite ("macOS does not confine
+  reads" + "one-shot bypasses operand checks" both false now).
+
+Re-anchored, not weakened (verdicts preserved, reasons refined where
+the mapping demands): metachar test +cwd (allowed, canary untouched),
+bare-names test renamed (allowed), agent + naming relative-no-cwd
+cases arg_constraint → not_escalatable (unapprovable → no ticket).
+Every pre-existing shell argv in the suite was surveyed for grammar
+compatibility before writing a line; forced-PDP tests bypass schemas
+by construction (cat/coverage unaffected).
+
+Tests: `tests/test_g05_semantics.py` (32: 5 A1/precision, 13 tokenizer
+battery incl. test-only path-valued short, 5 per-command PDP, 1
+unknown-binary, 1 kind-split, 4 overlap, 2 one-shot backstop, 2 bind
+unification); `test_cli.py` +1 (hand-built shape-invalid ticket
+refused at approve); `test_escalation.py` +1 assertion
+(matched_schema on the approved-shell path).
+
+- Local: `pytest -q` exit 0, `429 passed, 24 skipped` (was 396/24:
+  +32 G05, +1 CLI). Skips unchanged (22 model + 2 platform).

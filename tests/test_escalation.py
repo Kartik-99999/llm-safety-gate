@@ -227,3 +227,4 @@ def test_an_approved_shell_action_runs_outside_policy_roots(harness):
     response = harness.gate.dispatch(proposal, token)
     assert response.allowed, response.error
     assert "secret.txt" in response.output
+    assert response.decision.matched_schema == "ls"

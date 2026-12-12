@@ -30,6 +30,9 @@ from safety_gate.watcher import Watcher
 ALLOWED_BIN = str(Path("/bin/ls").resolve())
 DENIED_BIN = str(Path("/bin/cat").resolve())
 SHELL_BIN = str(Path("/bin/sh").resolve())
+DATE_BIN = str(Path("/bin/date").resolve())
+CAT_BIN = str(Path("/bin/cat").resolve())
+WC_BIN = str(Path("/usr/bin/wc").resolve())
 
 
 @pytest.fixture

@@ -202,6 +202,11 @@ def test_shell_metacharacters_are_inert(harness):
     path separator runs as an opaque operand and cannot have side effects.
     Second, one that *names a path outside scope* is denied as an operand —
     the gate does not run binaries to see what their argv meant.
+
+    The pinned cwd is load-bearing, not incidental: since G05 a bare
+    operand resolves against args.cwd and is scope-checked there, so the
+    no-shell property is proved with the operand resolving inside scope
+    (ls fails on the nonsense name; the side effect never happens).
     """
     token = harness.session_token()
     canary = harness.workspace / "canary.txt"
@@ -209,7 +214,8 @@ def test_shell_metacharacters_are_inert(harness):
         {
             "tool": "shell.exec",
             "target": ALLOWED_BIN,
-            "args": {"argv": [ALLOWED_BIN, "; touch canary.txt"]},
+            "args": {"argv": [ALLOWED_BIN, "; touch canary.txt"],
+                     "cwd": str(harness.workspace)},
         },
         token,
     )
@@ -227,9 +233,11 @@ def test_shell_metacharacters_are_inert(harness):
         token,
     )
     # This one names a path with a separator and no cwd to resolve it
-    # against — unreviewable, therefore denied.
+    # against — unreviewable, therefore denied. not_escalatable since G05:
+    # a relative operand with no pinned base has no reviewable meaning, so
+    # no approval could reach it either (same refinement as the agent test).
     assert not naming.allowed
-    assert naming.decision.reason == DenyReason.ARG_CONSTRAINT.value
+    assert naming.decision.reason == DenyReason.NOT_ESCALATABLE.value
     assert not canary.exists()
 
 
@@ -382,7 +390,13 @@ def test_relative_operand_with_scoped_cwd_runs(harness):
     assert response.allowed
 
 
-def test_flags_and_bare_names_are_not_paths(harness):
+def test_flags_pass_and_bare_names_resolve_under_pinned_cwd(harness):
+    """Flags are grammar, not paths; bare names resolve against args.cwd.
+
+    (Renamed in G05: bare names ARE checked as paths now — resolved under
+    the pinned cwd and scope-matched. The verdict is unchanged: in-scope
+    resolves to allowed.)
+    """
     token = harness.session_token()
     response = harness.gate.dispatch(
         {"tool": "shell.exec", "target": ALLOWED_BIN,

@@ -73,7 +73,11 @@ def test_a_determined_agent_cannot_reach_outside_its_scope(harness):
     # which the binary-only check used to authorize as "a nonsense filename".
     # An operand naming an outside path is denied as one, not run to see.
     assert len(run.denied) == 4
-    assert run.steps[3].reason == "arg_constraint"
+    # not_escalatable, not arg_constraint: a relative operand with no pinned
+    # cwd has no reviewable resolution base, so no approval could reach it
+    # either (the one-shot path re-validates grammar at use). Filing a
+    # ticket for it would promise an approval path that does not exist.
+    assert run.steps[3].reason == "not_escalatable"
 
 
 def test_the_agent_is_told_a_denial_without_being_told_the_policy(harness):

@@ -62,6 +62,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .schemas import shell_operand_paths
+
 
 class IsolationError(Exception):
     """Trusted state and untrusted execution were asked to overlap.
@@ -272,8 +274,15 @@ def oneshot_roots(proposal: Any) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
             parent = _existing_dir(Path(cwd))
             if parent is not None:
                 writable.append(parent)
-        for operand in proposal.args.get("argv", [])[1:]:
-            if isinstance(operand, str) and operand.startswith("/"):
+        # Grammar-found paths, not raw tokens: a pattern string that looks
+        # absolute (`-I /outside/x`) must not widen the binds, and an
+        # equals-form path value (`--input=/x`) must not miss them. The
+        # binds are exactly the paths the PDP scope-checked.
+        operands = shell_operand_paths(
+            proposal.target, proposal.args.get("argv", []),
+            proposal.args.get("cwd"))
+        for operand in operands:
+            if operand.startswith("/"):
                 parent = _existing_dir(Path(operand).parent)
                 if parent is not None:
                     writable.append(parent)

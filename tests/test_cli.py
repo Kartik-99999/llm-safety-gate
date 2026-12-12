@@ -209,6 +209,30 @@ def test_the_approval_prompt_shows_the_exact_action(gate_home, capsys, monkeypat
     assert "fs.read" in out
 
 
+def test_approve_refuses_a_ticket_the_grammar_cannot_parse(gate_home, capsys):
+    """Shape-invalid denials open no ticket — but a stale or hand-built one
+    must still refuse at approve time: minting would promise a grant that
+    dies unspent at first use."""
+    from safety_gate.decision import DenyReason, deny
+    from safety_gate.normalize import normalize
+    from safety_gate.proposal import ToolProposal
+
+    binary = str(Path("/bin/ls").resolve())
+    proposal = normalize(ToolProposal(
+        tool="shell.exec", target=binary,
+        args={"argv": [binary, "--frobnicate", str(gate_home["workspace"])],
+              "cwd": str(gate_home["workspace"])}))
+    store = EscalationStore(gate_home["state"] / "escalations")
+    ticket = store.open_ticket("test-session", proposal,
+                              deny(DenyReason.ARG_CONSTRAINT, "stale"))
+    rc = _run(gate_home, "escalations", "approve", ticket.ticket_id, "--yes")
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "cannot approve" in err
+    assert "unknown flag" in err
+    assert store.load(ticket.ticket_id).status == PENDING
+
+
 def test_the_approval_prompt_shows_the_pinned_binary_digest(gate_home, capsys, monkeypatch):
     """A shell approval binds bytes, not just a path: the prompt shows the
     digest pinned at authorize time, so a substituted binary cannot ride an
