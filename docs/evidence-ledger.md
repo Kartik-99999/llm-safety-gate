@@ -432,3 +432,44 @@ ticket). All plant-then-use, zero timing dependence.
   re-verified with a stated µs residual on macOS), and the
   truncate-before-verify destruction the new tests caught is fixed
   at root cause.
+
+## G05 — Semantic tool authorization: IN PROGRESS (audit)
+
+Audit of `_check_shell_operands` (`pdp.py:234-299`) + `_effective_limits`
+(`pdp.py:185-203`), read 2026-12-12, all confirmed in code (no probes yet):
+
+- A1 (bypass, to prove): `--opt=/outside/path` and glued `-I/outside`
+  forms. The check treats any non-`/`-leading operand containing `/` as
+  a cwd-relative path, so `(base / "--flag=/etc/passwd")` resolves
+  under the scoped cwd and PASSES — while the binary parses out the
+  absolute path. Any allowlisted binary with `--opt=path` flags is
+  affected. Needs a failing-then-passing regression test with a real
+  binary before the schema work claims it.
+- A2 (side-effect blindness): operands are matched against the UNION
+  of fs.read + fs.write scopes/rules with no notion of which operand
+  is read vs written. `cp`/`mv`/`ln`/`chmod` under a read-only scope
+  would pass the operand check and perform writes. Schemas must type
+  operands per command (read-path vs write-path vs flag) and match
+  each against the corresponding scope kind.
+- A3 (bare-name residual, documented line 251-252, still real): bare
+  names skip the check and resolve against the runner cwd. Narrowed
+  by cwd scoping but not closed; schemas should resolve bare operands
+  against the pinned cwd and check them like any other path.
+- A4 (rule overlap): `_effective_limits` takes max-across-rules
+  (documented intentional). Overlapping rules for one binary union to
+  the loosest. G05 must decide the combination semantics for schemas
+  (per-rule schema alternatives with explicit union vs tightest-wins)
+  and prove no expansion: two rules must never authorize what neither
+  authorizes alone.
+- A5 (default-deny gap): any binary the policy names gets the generic
+  treatment — unknown flags and `-exec`-style action flags are
+  unchecked. Schemas must default-deny unknown flags per command.
+- A6 (stale doc): `_check_shell_operands` docstring line 241 still
+  says "on macOS the sandbox does not confine reads" — G03 closed
+  that; update with the rewrite.
+- Design direction (not yet started): per-command schema table
+  (command → typed positional/flag grammar + side-effect class),
+  policy names schema+version per rule, PDP validates the COMPLETE
+  argv against the schema (no unchecked tails), cwd pinned + checked,
+  unknown binary/flag → deny. One-shot path reuses the same
+  validator (escalation must not bypass semantics).
