@@ -1017,3 +1017,42 @@ probed, implementation not started):
   snapshot moves and add no integrity once the digest pins).
 - Tooling: network OK (pip fetched six-1.17.0); ruff/pip-audit/
   gitleaks present; mypy + pip-tools + cyclonedx-bom to install.
+
+## G10 — Supply chain + CI: VERIFIED
+
+- E1 shipped (lockfiles): `requirements/dev.lock` (12 packages,
+  project + dev extra) and `requirements/tools.lock` (ruff, mypy,
+  pip-audit, cyclonedx-bom) via `pip-compile --generate-hashes`;
+  pyproject floors stay the source of truth. Reproduced in a
+  scratch 3.12 venv: `--require-hashes` install + `-e . --no-deps`
+  → `test_tokens.py` 20 passed. CI installs locks on all jobs.
+- E2+E3 shipped (pins): checkout@11d5960a, setup-python@a26af69b,
+  gitleaks-action@ff98106e, upload-artifact@ea165f8d (SHAs via
+  `gh api`, tags kept in trailing comments); images
+  3.11-bookworm@sha256:44a0a523…, 3.12-bookworm@sha256:d1f53c76…
+  (digests via Hub registry API — docker daemon down locally).
+- E4 shipped (gates): ruff config (F/E4/E7/E9/UP/I/B/N/BLE/RUF100/S,
+  target py311; no format gate — 63 hand-wrapped files, documented)
+  from 186 findings to zero: auto-fixables applied, StrEnum proven
+  by the unchanged suite tally, `_permit` executor precondition
+  asserted, S-rules documented per site or scoped per-file-ignores
+  (all reasons in pyproject). Caught mid-work: `--fix --select`
+  deleted 17 load-bearing noquas (RUF100 vs disabled rules) —
+  restored verbatim + re-verified zero. mypy config (3.11;
+  ignores only for yaml stubs + absent optional torch/transformers)
+  from 8 errors to zero. pip-audit clean on both locks (local +
+  CI). Gitleaks: 8 raw hits triaged to 5 fingerprints (3 fake
+  fixtures — `signature-fake-123`, `fake-key-bytes`, `s1` payload —
+  + 1 FP across 2 commits); `.gitleaksignore` with regen docs.
+  Caught mid-work: allowlist-only `.gitleaks.toml` REPLACES default
+  rules (canary proved the gate worthless) — deleted, fingerprints
+  used instead; canary re-verified firing. SBOM: CycloneDX from the
+  lock (12 components) uploaded as a CI artifact, never committed.
+- E5 (apt): names float by design, digest freezes the snapshot —
+  documented in ci.yml.
+- Run 48998175517 (commit 62f8af6): 5/5 SUCCESS first try —
+  Linux 630/24 ×2, macOS 629/25 ×2, supply-chain with ruff clean
+  + mypy 32 files + 2× audit clean + no leaks + `sbom` (16374B)
+  and `gitleaks-results.sarif` artifacts present via API. G10
+  complete: reproducible resolution, pinned CI, five supply-chain
+  gates, SBOM per run, no undocumented suppressions.
