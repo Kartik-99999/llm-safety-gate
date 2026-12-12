@@ -39,9 +39,10 @@ What this module enforces, and where:
   the key dir or state dir in either direction, and no *writable* root may
   cover the policy file or its parent. Called by `Sandbox.for_policy`
   (before backend detection, so the error is deterministic with or without a
-  backend), by `Sandbox.with_extra_roots`, by `PolicyEnforcementPoint`
-  .dispatch for one-shot grants (refused as NOT_ESCALATABLE, unspent), and by
-  `gate escalations approve` (refused before prompting).
+  backend), by `Sandbox.for_action` (every execution's minimal spec), by
+  `PolicyEnforcementPoint`.dispatch for one-shot grants (refused as
+  NOT_ESCALATABLE, unspent), and by `gate escalations approve` (refused
+  before prompting).
 * `check_workspace_layout` — `gate init` refuses a workspace overlapping
   trusted state, since the template policy grants the workspace verbatim.
 * `verify_private_key` / `verify_policy_file` — load-time permission checks.
@@ -71,7 +72,7 @@ class IsolationError(Exception):
     """
 
 
-def _resolve(path: str | Path) -> Path:
+def resolve_path(path: str | Path) -> Path:
     """Best-effort canonicalization. Never raises: a path that cannot even be
     resolved (symlink loop, vanishing parent) is compared lexically rather
     than crashing the gate — the overlap check then errs toward *more*
@@ -103,9 +104,9 @@ class TrustedPaths:
 
     def __init__(self, keys_dir: str | Path, state_dir: str | Path,
                  policy_file: str | Path):
-        object.__setattr__(self, "keys_dir", _resolve(keys_dir))
-        object.__setattr__(self, "state_dir", _resolve(state_dir))
-        object.__setattr__(self, "policy_file", _resolve(policy_file))
+        object.__setattr__(self, "keys_dir", resolve_path(keys_dir))
+        object.__setattr__(self, "state_dir", resolve_path(state_dir))
+        object.__setattr__(self, "policy_file", resolve_path(policy_file))
 
     @property
     def sealed(self) -> tuple[Path, Path]:
@@ -160,7 +161,7 @@ def check_roots(
     for kind, roots in (("writable", writable), ("readable", readable),
                         ("runtime", runtime)):
         for root in roots:
-            resolved = _resolve(root)
+            resolved = resolve_path(root)
             for name, path in sealed:
                 if _overlaps(resolved, path):
                     raise IsolationError(
@@ -170,7 +171,7 @@ def check_roots(
                         "policy root) so the two do not overlap."
                     )
     for root in writable:
-        resolved = _resolve(root)
+        resolved = resolve_path(root)
         policy = trusted.policy_file
         # One condition covers both the file and its parent dir: a writable
         # root equal to the parent *contains* the file, so replacement via
@@ -217,7 +218,7 @@ def check_workspace_layout(
     path for the common case.
     """
     trusted = TrustedPaths(keys_dir, state_dir, policy_file)
-    ws = _resolve(workspace)
+    ws = resolve_path(workspace)
     for name, path in (("signing-key directory", trusted.keys_dir),
                        ("gate state directory", trusted.state_dir)):
         if _overlaps(ws, path):
@@ -241,10 +242,10 @@ def check_workspace_layout(
 def oneshot_roots(proposal: Any) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     """(writable, readable) dirs a one-shot grant needs bound for one action.
 
-    Single home of the derivation formerly inside
-    `PEP._oneshot_sandbox`: the approve-time refusal, the dispatch-time
-    refusal, and the execution-time extension all call this, so the three can
-    never disagree about what a grant would bind. Semantics unchanged: only
+    Single home of the action-root derivation: the approve-time refusal, the
+    dispatch-time refusal, and `Sandbox.for_action` (every execution's
+    minimal spec) all call this, so the three can never disagree about what
+    a grant would bind. Semantics unchanged: only
     existing dirs are added (a missing parent fails the bind and would fail
     the tool anyway), reads bind read-only, the shell binary binds read-only.
     """
@@ -277,6 +278,34 @@ def oneshot_roots(proposal: Any) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
                 if parent is not None:
                     writable.append(parent)
     return tuple(writable), tuple(readable)
+
+
+def clamp_roots(
+    roots: tuple[Path, ...], ceilings: list[Any]
+) -> tuple[Path, ...]:
+    """Fit per-action roots inside the session's granted ceilings.
+
+    The derivation names parent directories, and a parent can exceed the
+    grant: an action on a scope root itself (`ls` of the granted dir) derives
+    the root's parent, which may cover the whole disk. For each root: keep it
+    if it sits inside a ceiling; else keep the ceilings it covers (bind the
+    granted part, not the named part); else drop it — outside the grant
+    entirely, so the action fails inside the child instead of escaping the
+    grant. Empty ceilings (a forced test with no matching scopes) drop
+    everything: fail closed.
+    """
+    ceiling_roots: list[Path] = []
+    for matcher in ceilings:
+        ceiling_roots.extend(resolve_path(u) for u in matcher.under)
+        ceiling_roots.extend(resolve_path(e) for e in matcher.exact)
+    out: list[Path] = []
+    for root in roots:
+        resolved = resolve_path(root)
+        if any(resolved == c or resolved.is_relative_to(c) for c in ceiling_roots):
+            out.append(resolved)
+            continue
+        out.extend(c for c in ceiling_roots if c.is_relative_to(resolved))
+    return tuple(dict.fromkeys(out))
 
 
 def check_oneshot_proposal(trusted: TrustedPaths, proposal: Any) -> None:

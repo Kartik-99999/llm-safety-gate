@@ -51,7 +51,6 @@ from .isolation import (
     TrustedPaths,
     check_oneshot_proposal,
     ensure_private_dir,
-    oneshot_roots,
 )
 from .keys import load_public_key
 from .normalize import NormalizationError, normalize
@@ -567,14 +566,29 @@ class PolicyEnforcementPoint:
         # refusal — that would be a different lie from the one we are avoiding.
         # The authorization record above is already durable, so the trail still
         # shows what was permitted; what goes missing is how it turned out.
-        sandbox = None
+        #
+        # Per-action confinement (G03): every execution runs under a spec
+        # derived from this action, never the policy-wide standing spec.
+        # Sessions clamp into their granted scopes (shell actions clamp
+        # against the file scopes too, since operands and cwd match those —
+        # same layers the PDP checked); one-shots are explicitly unclamped
+        # (the operator approved these exact paths, and step 6b already
+        # refused trusted-covering ones — `for_action` re-checks as backstop).
+        # `for_action` raising here means the deployment contradicts itself
+        # (clean at start, overlapping now — only a hand-built PEP can do
+        # that): it propagates, fail-closed and loud.
         if grant.is_oneshot:
-            # A one-shot grant authorizes an exact action *outside* the policy
-            # roots — but the sandbox spec is derived from those roots, so the
-            # approved action would die with EPERM inside the child. Extend
-            # the spec for this execution only, to exactly the approved
-            # paths; the standing spec is untouched.
-            sandbox = self._oneshot_sandbox(proposal)
+            clamp_to = None
+        elif proposal.tool == "shell.exec":
+            clamp_to = [
+                s.target for s in grant.scopes
+                if s.tool in ("shell.exec", "fs.read", "fs.write")
+            ]
+        else:
+            clamp_to = [
+                s.target for s in grant.scopes if s.tool == proposal.tool
+            ]
+        sandbox = self._executor.sandbox.for_action(proposal, clamp_to=clamp_to)
         try:
             result = self._executor.run(
                 proposal, dict(decision.obligations), sandbox=sandbox
@@ -623,29 +637,6 @@ class PolicyEnforcementPoint:
             decision=decision,
             audit_seq=record["seq"],
             audit_incomplete=incomplete,
-        )
-
-    def _oneshot_sandbox(self, proposal: ToolProposal) -> Any:
-        """Execution-time spec extension for a human-approved action.
-
-        Only existing directories are added: a not-yet-existing parent would
-        fail the bind on bubblewrap and fail the action in the tool anyway
-        ("the gate will not create directories implicitly"). An approved read
-        gets a read-only binding; anything else gets the approved dirs
-        writable — the operator reviewed these exact bytes, so an approved
-        action that mysteriously fails inside the child is the failure mode
-        being avoided. The extension still covers only the named dirs, and
-        network/signal/process confinement is unchanged.
-
-        The root derivation lives in `isolation.oneshot_roots`, shared with
-        the approve-time and dispatch-time refusals so the three can never
-        disagree about what a grant would bind. `with_extra_roots` re-checks
-        the overlap guard as the last resort.
-        """
-        assert self._executor is not None  # checked before _permit is reached
-        writable, readable = oneshot_roots(proposal)
-        return self._executor.sandbox.with_extra_roots(
-            writable=writable, readable=readable
         )
 
     def _record_outcome(self, body: dict[str, Any]) -> bool:

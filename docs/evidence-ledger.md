@@ -234,3 +234,105 @@ claims.
   half). Skip count unchanged (22 model-gated + 2 platform).
   G02 complete: 6 fixture-layout fixes, zero assertion changes, no new
   skips, no bypasses.
+
+## G03 — Capability-bound sandboxing (implemented; CI confirmation pending)
+
+Two halves: per-action specs (both platforms) and genuine macOS read
+confinement. The macOS half was an investigation first — every element
+below was probed directly with `sandbox-exec` before being encoded.
+
+macOS read-confinement discovery (all on this machine, `sandbox-exec` +
+`log show` subsystem `com.apple.sandbox.reporting`):
+- The old "not expressible" conclusion was wrong, precisely located:
+  startup does `file-read-data /` + `file-read-metadata /` on the root
+  ITSELF (violation log quoted), which no enumeration of children can
+  cover. `(literal "/")` covers exactly that — and empirically nothing
+  else (`ls /` still EPERM under it).
+- Narrowed reads compose: literal-"/" anchor + metadata-only ancestor
+  literals (traverse works, `ls` of the ancestor EPERM — proven) +
+  subpath allows for trees + literal allows for files. Sibling reads
+  outside the allowlist EPERM; nested allowed reads work.
+- Python needs `-P`: with cwd outside the allows, every `import` dies
+  with EPERM inside importlib (`_path_importer_cache`; ENOENT would be
+  caught, EPERM is not — the same code works on Linux where the unbound
+  cwd fails with ENOENT). `-P` fixes it from any cwd (probed).
+- sys.path[0] shadowing is a REAL pre-existing vuln, both platforms: a
+  `safety_gate.py` in the runner's cwd EXECUTED (`SHADOW-RAN-INSTEAD`
+  printed) without `-P`; ignored with `-P`. The runner's cwd is
+  routinely agent-writable. Fixed by `CHILD_PYTHON_FLAGS = ("-P",)` on
+  both argv sites (runner + verify probe); regression test proven
+  load-bearing (passes with, fails without, verified by temporary
+  revert). Cross-ref G04 (substitution sensitivity generally).
+- Framework re-exec is gated: homebrew/setup-python re-exec into
+  `.../Python.app/Contents/MacOS/Python`, surfacing as `posix_spawn ...
+  Undefined error: 0`. Covered by `process-exec (subpath
+  sys.base_prefix)` — probed that subpath-qualified exec composes
+  (allowlisted exec runs, other exec refused exit 71).
+- First exec is gated too (probed): the interpreter's whole resolution
+  chain needs read+exec literals — hence `_mac_link_forms`.
+- argv[0] is parent-resolved only (`_child_python`): full resolution
+  would lose the venv (pyvenv.cfg sits next to argv[0]'s directory);
+  unresolved parents would fail the exec gate (`/tmp/...` spawn
+  refused — probed).
+- Ancestor-listing leak: NONE (metadata-only ancestors cannot be
+  listed — probed both directions). The one accepted breadth: an
+  allowlisted tree's own entries are listable (necessary), and the
+  runtime trees vary honestly by Python layout (homebrew narrow;
+  system `/usr`-prefixed would be broader — documented, still excludes
+  $HOME//etc).
+- Non-goals confirmed by probe: file-read allows do NOT gate exec
+  (non-allowlisted cat spawned+read — hence per-binary exec literals);
+  default-deny gates exec with no explicit deny needed.
+
+Implementation (`sandbox.py` + `isolation.py` + `pep.py`):
+- `SandboxExecBackend.confines_reads = True`; profile rebuilt:
+  narrowed reads (anchor/ancestors/trees/files), per-binary exec
+  literals (readable files), base_prefix exec subpath, writable roots
+  get read+write (read-after-write parity with bwrap --bind), /dev
+  null reads added (subprocess stdin), G02 trusted denies KEPT as
+  backstop after the allows. `verify()` now asserts `read_outside`
+  blocked on macOS (the flip) alongside `denied_read`.
+- `default_runtime_paths()` platform-split: macOS drops
+  `/System/Library`, `/Library/Developer`, whole `/opt/homebrew`
+  (imports incl. ssl proven without them), keeps `/opt/homebrew/lib`
+  + `/opt/homebrew/opt` (dylib homes; `.../etc` secrets excluded).
+  Linux list byte-identical to before (zero regression surface there).
+- `Sandbox.for_action(proposal, clamp_to=)` (replaces
+  `with_extra_roots`, deleted): minimal per-action spec from
+  `oneshot_roots`, clamped into the session's granted ceilings
+  (`clamp_roots`: inside→keep, covering→narrow to ceiling,
+  disjoint→drop/fail-closed), minimal runtime (bins travel via
+  readable, where macOS makes exec literals and bwrap ro-binds),
+  denies from trusted, overlap-guarded. `clamp_to=None` only for
+  approved one-shots and PDP-bypassing tests, written out (no
+  default — a forgotten clamp must never silently widen).
+- `_permit` builds the action sandbox for EVERY execution (session
+  clamped to grant scopes — shell also against file scopes, mirroring
+  the PDP's operand layers; one-shot explicit-None); `_oneshot_sandbox`
+  deleted. Nothing executes under the standing spec anymore.
+- `verify()` resolves its tmp paths (the child must open
+  `/private/var/...`, never traverse the deliberately unallowlisted
+  `/var` link). Shell operands name RAW paths (normalize rewrites only
+  target/cwd), so `for_action` collects their symlink files into
+  `spec.links` → readlink literals: `/tmp/x`-style operands keep
+  working without allowlisting /tmp (a link literal reveals one target
+  string; the target still needs its own allow). G05 owns operand
+  semantics; this preserves the status quo, nothing more.
+
+Tests: `tests/test_confinement.py` (11: shadow hijack, 4 split-grant
+discriminators incl. positive control + clamp edge, 5 pure profile-shape
+units incl. link-chain loop cap, 1 symlinked-operand traversal);
+`test_isolation.py` +3 clamp units, 2
+`with_extra_roots` tests rewritten onto `for_action` (same guarantees:
+refusal + deny preservation + minimality — mechanism replaced, pins
+re-anchored, not weakened);
+`test_read_confinement_matches_what_the_backend_claims` strengthened to
+unconditional (the allowed-leak branch it was written to shed is shed);
+`_exec_python` builds explicit unclamped action sandboxes + `-P`
+grandchild (with honesty note); curl-test docstring notes the macOS
+spawn-layer pass.
+
+- Local: `pytest -q` exit 0, `382 passed, 24 skipped` (was 368/24:
+  +1 shadow, +3 clamp, +4 split-grant/edge, +5 profile units, +1
+  operand-link).
+- Linux/macOS CI: pending (this commit).

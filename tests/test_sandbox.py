@@ -38,11 +38,21 @@ def _exec_python(harness, code: str, timeout: int = 20):
 
     Deliberately bypasses the PDP (which would refuse an interpreter, and
     rightly so) because what is under test here is the OS layer, not policy.
+    The action sandbox is therefore built explicitly unclamped — there is no
+    grant to clamp into, by design — binding exactly the interpreter the
+    proposal names, nothing policy-wide.
+    `-P` for the same reason the runner uses it (see CHILD_PYTHON_FLAGS):
+    the grandchild inherits an unreadable cwd, and an `import` past it dies
+    with EPERM inside importlib. That quirk is not what these tests measure.
     """
     proposal = normalize(
-        ToolProposal("shell.exec", sys.executable, {"argv": [sys.executable, "-c", code]})
+        ToolProposal("shell.exec", sys.executable,
+                     {"argv": [sys.executable, "-P", "-c", code]})
     )
-    return harness.gate._executor.run(proposal, {"timeout_seconds": timeout})
+    sandbox = harness.gate._executor.sandbox.for_action(proposal, clamp_to=None)
+    return harness.gate._executor.run(
+        proposal, {"timeout_seconds": timeout}, sandbox=sandbox
+    )
 
 
 # ------------------------------------------------------------------- network
@@ -92,7 +102,10 @@ def test_loopback_is_also_unreachable(harness):
 @pytest.mark.skipif(not Path(CURL).exists(), reason="curl not present")
 def test_a_real_http_client_cannot_reach_out(harness):
     """The socket test proves the syscall is blocked; this proves a normal
-    tool someone would actually reach for is blocked too."""
+    tool someone would actually reach for is blocked too. (On macOS the
+    narrowed G03 profile refuses the exec itself — curl is not the action's
+    binary — so this passes at the spawn layer there rather than at the
+    network layer. Either way the client cannot reach out.)"""
     proposal = normalize(
         ToolProposal("shell.exec", CURL, {"argv": [CURL, "-s", "-m", "8", "https://example.com"]})
     )

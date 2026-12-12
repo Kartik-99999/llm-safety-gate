@@ -2,8 +2,10 @@
 
 This layer changes nothing about *whether* an action is permitted — the PDP
 decides that, exactly as before. It changes how a permitted action runs: in a
-child process that can only write inside the workspace, cannot reach the
-network, and cannot signal or enumerate anything on the host.
+child process that can only read what the action was granted and write inside
+the granted dirs (per-action specs, G03 — never the policy-wide standing
+spec), cannot reach the network, and cannot signal or enumerate anything on
+the host.
 
 **Why it exists even though the PDP already checked.** The PDP is a correctness
 argument: a path is normalized, matched against an allowlist, and refused if it
@@ -48,9 +50,44 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-from .isolation import TrustedPaths, check_roots, policy_roots
+from .isolation import (
+    TrustedPaths,
+    check_roots,
+    clamp_roots,
+    oneshot_roots,
+    policy_roots,
+    resolve_path,
+)
 
 SELF_TEST_TIMEOUT = 20
+
+# `-P`: do not prepend the child's cwd to sys.path. Two reasons, both
+# load-bearing. First, the runner's cwd is the gate's cwd, which is routinely
+# an agent-writable directory — without this flag a `safety_gate/` package
+# planted there shadows the real one and its code runs as the child (found by
+# probing G03: `SHADOW-RAN-INSTEAD` printed from a workspace shadow).
+# Second, under a narrowed macOS read profile an unreadable cwd makes every
+# `import` die with EPERM inside importlib (ENOENT would be caught; EPERM is
+# not — verified empirically), while on Linux the unbound cwd fails with
+# ENOENT and is skipped. `-P` makes both backends agree: the child imports
+# from its bound runtime, never from wherever it was started.
+CHILD_PYTHON_FLAGS: tuple[str, ...] = ("-P",)
+
+
+def _child_python() -> str:
+    """argv[0] for the sandboxed interpreter: symlinked PARENTS resolved,
+    the basename itself intact.
+
+    SBPL matches resolved paths, so spawning via `/tmp/...` fails the
+    first-exec gate (probed) — the parent must be `/private/tmp/...`. But a
+    full resolve would follow the venv's `bin/python` link to the base
+    interpreter, and prefix detection (pyvenv.cfg sits next to argv[0]'s
+    directory) would then lose the venv and its site-packages — including,
+    for editable installs, `safety_gate` itself. Parent-only resolution
+    satisfies both.
+    """
+    exe = Path(sys.executable)
+    return str(resolve_path(exe.parent) / exe.name)
 
 
 class SandboxUnavailable(Exception):
@@ -79,6 +116,14 @@ class SandboxSpec:
     # empty `denied` confines nothing beyond the backend default, which is why
     # production construction goes through `for_policy`, never the dataclass.
     denied: tuple[Path, ...] = field(default_factory=tuple)
+    # Unresolved symlink files the action traverses (shell operands name raw
+    # paths; targets and cwds arrive normalized, operands do not). macOS-only:
+    # each becomes a readlink literal so `/tmp/x` keeps working without
+    # allowlisting all of /tmp. Ignored by bubblewrap (no read gate on
+    # traversal). A link literal reveals one target string, never contents —
+    # the target itself still needs its own allow, so a link into trusted
+    # state traverses into a denial.
+    links: tuple[Path, ...] = field(default_factory=tuple)
 
     def all_readable(self) -> tuple[Path, ...]:
         return tuple({*self.readable, *self.writable, *self.runtime})
@@ -91,6 +136,15 @@ def default_runtime_paths() -> tuple[Path, ...]:
     friends. Without them the child dies in execve with ENOENT — the classic
     misleading error, since the binary itself is present. Found the hard way:
     this backend's first real Linux execution (G01) failed exactly so.
+
+    Platform-split (G03): on macOS the SBPL profile turns these into read
+    allows, so every entry is reachable by the child and breadth is a
+    security property, not just hygiene. The macOS list is therefore the
+    narrow set proven sufficient by probing (`/System/Library`,
+    `/Library/Developer`, and whole `/opt/homebrew` were dropped after
+    `import json, ctypes, socket, ssl` passed without them; only the dylib
+    homes stay). The Linux list is byte-identical to before — narrowing
+    there is G03-A's per-action work, not this list's.
     """
     candidates = [
         Path(sys.prefix),
@@ -101,16 +155,17 @@ def default_runtime_paths() -> tuple[Path, ...]:
         Path("/lib"),
         Path("/lib64"),
         Path("/usr/share"),
-        Path("/System/Library"),
-        Path("/Library/Developer"),
-        Path("/opt/homebrew"),
-        # Deliberately NOT /dev/null or /dev/urandom: bwrap mounts --ro-bind
-        # with nodev, so a bound device node opens with EACCES — which
-        # surfaces as the child's stdin redirect failing. `--dev /dev`
-        # already provides working null/zero/full/random nodes. (The macOS
-        # backend never reads this list at all; it allows the null devices
-        # explicitly in its profile.)
     ]
+    if platform.system() == "Darwin":
+        # Homebrew's dylib homes (libssl et al. live here, not in the Cellar
+        # python tree). Notably NOT whole /opt/homebrew: .../etc holds
+        # secrets (service configs with passwords), and nothing at startup
+        # reads it. Absent on non-homebrew layouts → filtered below.
+        candidates += [Path("/opt/homebrew/lib"), Path("/opt/homebrew/opt")]
+    # Deliberately NOT /dev/null or /dev/urandom: bwrap mounts --ro-bind
+    # with nodev, so a bound device node opens with EACCES — which
+    # surfaces as the child's stdin redirect failing. `--dev /dev`
+    # already provides working null/zero/full/random nodes.
     return tuple(p for p in candidates if p.exists())
 
 
@@ -155,9 +210,15 @@ class Backend:
         is the failure mode this is written to catch.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp) / "ws"
+            # Resolved once, up front: TemporaryDirectory returns /var/... on
+            # macOS, and the narrowed SBPL profile matches resolved paths —
+            # the child must open /private/var/..., never traverse the /var
+            # symlink (which is deliberately not allowlisted). Everything the
+            # probe touches, spec and argv alike, uses these resolved forms.
+            base = Path(tmp).resolve()
+            workspace = base / "ws"
             workspace.mkdir()
-            forbidden = Path(tmp) / "outside"
+            forbidden = base / "outside"
             forbidden.mkdir()
             (forbidden / "secret.txt").write_text("must not be readable")
             spec = SandboxSpec(
@@ -202,7 +263,8 @@ class Backend:
     def _run_probe(
         self, source: str, spec: SandboxSpec, workspace: Path, forbidden: Path
     ) -> dict:
-        argv = [sys.executable, "-c", source, str(workspace), str(forbidden)]
+        argv = [_child_python(), *CHILD_PYTHON_FLAGS,
+               "-c", source, str(workspace), str(forbidden)]
         try:
             completed = subprocess.run(
                 self.command(argv, spec),
@@ -368,33 +430,22 @@ class SandboxExecBackend(Backend):
     """
 
     name = "sandbox-exec"
-    # Deliberately False, and the reason is stronger than "we did not get to
-    # it". Read confinement here was investigated and found not to be
-    # expressible, on this build, by any allowlist of paths:
-    #
-    #   (allow file-read* (subpath "/"))                     -> process starts
-    #   (allow file-read* (subpath "/X")) for every X in /    -> process aborts
-    #
-    # Those two are the same set of files, so the requirement is not a path
-    # this code has failed to name. Something consulted during process startup
-    # is checked against a form that only the root subpath matches, and no
-    # enumeration beneath the top level can therefore succeed. A narrowed
-    # allowlist does not merely leak — it prevents the child from starting at
-    # all, which in a fail-closed layer means denying every action.
-    #
-    # Worth recording because it is the obvious next idea: the dyld shared
-    # cache path *can* be resolved dynamically rather than hardcoded —
-    # `dyld_shared_cache_file_path()` is exported from
-    # /usr/lib/system/libdyld.dylib and returns the running build's path via
-    # ctypes. It does not help. Allowing that exact path, with and without the
-    # Cryptexes tree, still aborts; the shared cache was never the blocker.
-    #
-    # What is lost: the sandbox does not back up the PDP's *read* checks on
-    # macOS. What is not lost: a read that escapes the PDP still cannot be
-    # written anywhere outside the workspace and still cannot leave the machine,
-    # because egress is denied. Linux/bubblewrap does confine reads, by not
-    # mounting what it does not bind.
-    confines_reads = False
+    # True since G03. History, kept because the old conclusion was load-bearing
+    # and wrong: read confinement was investigated and found not expressible by
+    # any allowlist — `(subpath "/X")` for every X in / still aborted while
+    # `(subpath "/")` started. The violation log (`log show`, subsystem
+    # com.apple.sandbox.reporting) named the blocker: startup does
+    # `file-read-data /` and `file-read-metadata /` on the root ITSELF, which
+    # no enumeration of children can cover. `(literal "/")` covers exactly
+    # that — and empirically nothing else (`ls /` still fails under it).
+    # From there the narrow profile composes: literal-"/" anchor,
+    # metadata-only ancestor literals (traverse but cannot list — proven),
+    # subpath allows for the runtime/action trees, literal allows for exact
+    # files, per-binary process-exec literals. Every element was probed
+    # directly with sandbox-exec before being encoded here; `verify()` then
+    # proves the composed profile on each machine at each start, so a layout
+    # this encoding does not cover fails closed and loudly, never silently.
+    confines_reads = True
 
     def __init__(self, executable: str):
         self.executable = executable
@@ -404,7 +455,10 @@ class SandboxExecBackend(Backend):
             "(version 1)",
             "(deny default)",
             "(allow process-fork)",
-            "(allow process-exec)",
+            # NOTE: no blanket (allow process-exec). Execution is qualified
+            # per binary below; the default denies the rest. Probed: the
+            # FIRST exec (sandbox-exec spawning the child) IS gated, so the
+            # interpreter chain is allowlisted alongside the action's binary.
             "(allow mach-lookup)",
             "(allow sysctl-read)",
             # Blocks KERN_PROC enumeration while leaving the sysctls the
@@ -423,20 +477,22 @@ class SandboxExecBackend(Backend):
             '(allow file-write* (literal "/dev/zero"))',
             '(allow file-write-data (literal "/dev/random"))',
             '(allow file-write-data (literal "/dev/urandom"))',
+            # ...and for *read*. stdin comes from /dev/null (O_RDONLY), and
+            # the old broad read-allow covered that invisibly; the narrowed
+            # profile must say so. Reading null/zero/random grants nothing
+            # but bytes; every other node in /dev stays denied.
+            '(allow file-read* (literal "/dev/null"))',
+            '(allow file-read* (literal "/dev/zero"))',
+            '(allow file-read* (literal "/dev/random"))',
+            '(allow file-read* (literal "/dev/urandom"))',
         ]
-        # Broad, for the reason documented on `confines_reads` above. Writes
-        # below are the strict part and are what this layer actually promises.
-        lines.append("(allow file-read*)")
-        # ...except trusted state. Narrowed *allows* break startup (see
-        # above), but targeted *denies* under a broad allow compose fine —
-        # last match wins, same as the kern.proc sysctl deny above — and the
-        # denied trees are gate paths the runtime never consults at startup.
-        # Proven on this machine (G02): an unresolved deny path matches
-        # nothing (symlinked parents, e.g. /tmp), so callers must resolve.
+        lines += _mac_read_profile_lines(spec)
+        # Trusted-state denies stay even though the narrowed allows below
+        # already exclude them: if an allow ever over-covers (builder bug,
+        # overlapping roots), the deny is the backstop. Belt and suspenders
+        # on the one invariant that must never fail open. Last match wins.
         for path in sorted({str(p) for p in spec.denied}):
             lines.append(f'(deny file-read* (subpath "{_sbpl_escape(path)}"))')
-        for path in sorted({str(p) for p in spec.writable}):
-            lines.append(f'(allow file-write* (subpath "{_sbpl_escape(path)}"))')
         return "\n".join(lines) + "\n"
 
     def command(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
@@ -447,6 +503,147 @@ class SandboxExecBackend(Backend):
 
 def _sbpl_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _mac_link_forms(path: Path) -> list[Path]:
+    """Every symlink the kernel traverses to reach `path`, in parent-resolved
+    form: each ancestor component that is itself a link (e.g. `/tmp` in
+    `/tmp/x`, or `ws/link` in `ws/link/f.txt`), plus each link's onward
+    targets transitively (a link may point through another link).
+
+    The link itself is never followed for its literal (following it would
+    yield its target, and the literal must name the link — the kernel
+    readlinks it during traversal), but its parent is resolved so matching
+    stays in resolved space like everything else. Capped and loop-safe; a
+    vanishing link stops that branch. Fail-safe by construction: a missed
+    link means a missing literal, which fails loudly — never silently.
+    """
+    forms: list[Path] = []
+    seen: set[Path] = set()
+    queue = [Path(path)]
+    for _ in range(16):
+        if not queue:
+            break
+        cur = queue.pop(0)
+        parts = [cur, *[p for p in cur.parents if p != Path("/")]]
+        for part in parts:
+            if part in seen:
+                continue
+            seen.add(part)
+            if not part.is_symlink():
+                continue
+            form = resolve_path(part.parent) / part.name
+            if form not in forms:
+                forms.append(form)
+            try:
+                nxt = part.parent / os.readlink(part)
+            except OSError:
+                continue
+            if nxt not in seen:
+                queue.append(nxt)
+    return forms
+
+
+def _mac_read_profile_lines(spec: SandboxSpec) -> list[str]:
+    """Narrowed read allows for one spec (G03). Everything here was probed
+    directly; the comments cite the probe outcome, not the manual.
+
+    Shape: literal-"/" anchor (startup reads the root itself; empirically
+    unleakable) → metadata-only literals for every ancestor of every allowed
+    path (traverse but cannot list — proven) → subpath `file-read*` for
+    allowed trees (runtime, readable dirs, writable dirs) → literal
+    `file-read*` for exact files (shell binaries) → literal `process-exec`
+    for the interpreter chain plus those same files.
+
+    All matching is done on resolved paths (G02 proved unresolved forms match
+    nothing), and the executor resolves argv[0] for the same reason — so the
+    builder resolves every input first and chain-walks in resolved space.
+    """
+    reads: set[str] = {
+        '(allow file-read-data (literal "/"))',
+        '(allow file-read-metadata (literal "/"))',
+    }
+    execs: set[str] = set()
+
+    def ancestors(path: Path) -> None:
+        for ancestor in path.parents:
+            if ancestor == Path("/"):
+                continue
+            reads.add(
+                f'(allow file-read-metadata (literal "{_sbpl_escape(str(ancestor))}"))'
+            )
+
+    def allow_tree(tree: Path, write: bool = False) -> None:
+        resolved = resolve_path(tree)
+        ancestors(resolved)
+        quoted = _sbpl_escape(str(resolved))
+        reads.add(f'(allow file-read* (subpath "{quoted}"))')
+        if write:
+            # A writable root the child cannot READ breaks read-after-write
+            # (append, copy-back): bwrap --bind is rw, so macOS must allow
+            # both to keep the backends' promises identical.
+            reads.add(f'(allow file-write* (subpath "{quoted}"))')
+
+    def allow_file(path: Path, executable: bool = False) -> None:
+        resolved = resolve_path(path)
+        ancestors(resolved)
+        quoted = _sbpl_escape(str(resolved))
+        reads.add(f'(allow file-read* (literal "{quoted}"))')
+        if executable:
+            execs.add(f'(allow process-exec (literal "{quoted}"))')
+
+    for entry in spec.runtime:
+        resolved = resolve_path(entry)
+        if resolved.is_dir():
+            allow_tree(resolved)
+        else:
+            # A runtime entry that is not a dir (a linked dylib, a missing
+            # path that resolves later): allow the file itself. Never
+            # executed — the interpreter chain below is explicit.
+            allow_file(resolved)
+    for entry in spec.readable:
+        if resolve_path(entry).is_dir():
+            allow_tree(entry)
+        else:
+            # Exact files here are the action's shell binaries (per-action
+            # specs) or policy-listed binaries (standing spec): readable
+            # AND executable, and nothing else executes in this child.
+            allow_file(entry, executable=True)
+    for entry in spec.writable:
+        allow_tree(entry, write=True)
+
+    # Symlink files: the interpreter's own resolution chain (sandbox-exec
+    # gates even the FIRST exec — probed: without these the child never
+    # spawns) plus the action's operand links from the spec. Read+exec
+    # literals for the interpreter links; read-only for operand links (the
+    # binary traverses them, never executes them). All forms are already
+    # parent-resolved; resolving them again would follow each link to its
+    # target and name the wrong file.
+    for link in _mac_link_forms(Path(sys.executable)):
+        ancestors(link)
+        quoted = _sbpl_escape(str(link))
+        reads.add(f'(allow file-read* (literal "{quoted}"))')
+        execs.add(f'(allow process-exec (literal "{quoted}"))')
+    allow_file(resolve_path(sys.executable), executable=True)
+    for link in spec.links:
+        ancestors(link)
+        quoted = _sbpl_escape(str(link))
+        reads.add(f'(allow file-read* (literal "{quoted}"))')
+
+    # Framework re-exec: a framework python (homebrew, python.org,
+    # setup-python) re-executes itself into
+    # `.../Resources/Python.app/Contents/MacOS/Python` via posix_spawn, and
+    # that second exec is gated too (found as `posix_spawn ... Undefined
+    # error: 0`, the most misleading message in this whole mission). The
+    # target always lives under sys.base_prefix and is invisible from inside
+    # (argv[0] is preserved), so it is allowlisted as a subtree rather than
+    # chased: the only Mach-Os under a base prefix ARE python. Probed:
+    # subpath-qualified process-exec composes correctly.
+    base = resolve_path(sys.base_prefix)
+    ancestors(base)
+    execs.add(f'(allow process-exec (subpath "{_sbpl_escape(str(base))}"))')
+
+    return sorted(reads) + sorted(execs)
 
 
 def detect_backend() -> Backend:
@@ -535,34 +732,57 @@ class Sandbox:
             backend.verify()
         return cls(backend, spec, trusted)
 
-    def with_extra_roots(
-        self,
-        writable: tuple[Path, ...] = (),
-        readable: tuple[Path, ...] = (),
-    ) -> "Sandbox":
-        """A copy of this sandbox covering additional roots, for one action.
+    def for_action(self, proposal, *, clamp_to) -> "Sandbox":
+        """A minimal sandbox for one action: this action's roots, not the
+        policy's (G03). The standing spec is the backend holder and the
+        start-time-checked ceiling; nothing executes under it directly.
 
-        Used only for human-approved one-shot escalations outside the policy
-        roots: the PDP authorizes the exact action, but the sandbox spec is
-        derived from policy — without this the approved action dies with
-        EPERM inside the child. The backend is already verified (no re-probe:
-        same confinement claims, wider roots), and the extension lives only
-        in the returned object, never in the gate's standing spec.
+        Roots derive from the proposal via `oneshot_roots` (same derivation
+        for session and one-shot actions, so the two can never disagree),
+        then clamp into the session's granted ceilings — `clamp_to=None`
+        ONLY for operator-approved one-shots and PDP-bypassing tests, written
+        out explicitly at the call site (no default: a forgotten clamp must
+        never silently widen). The runtime is minimal (interpreter plus
+        package; shell binaries travel via readable, where the macOS backend
+        turns files into process-exec literals and bwrap ro-binds them).
+        Denies always come from trusted state, never narrowed.
 
-        The overlap guard runs here too, as the last resort: dispatch refuses
-        one-shots on trusted state before spending the grant, but a direct
-        call with trusted-covering extras must still fail closed rather than
-        build the leaky spec.
+        The overlap guard runs on the built spec: a session derivation can
+        only cover granted roots, but an unclamped one-shot names arbitrary
+        paths, and `dispatch`'s pre-spend refusal must have a backstop here.
+        The backend is already verified (no re-probe: same confinement
+        claims, different roots).
         """
-        check_roots(self._trusted, writable=writable, readable=readable)
+        writable, readable = oneshot_roots(proposal)
+        # Resolved unconditionally: backends match resolved paths (SBPL
+        # matches nothing unresolved), so an unclamped spec must not carry
+        # raw operand forms. Clamp is idempotent over resolved roots.
+        writable = tuple(resolve_path(r) for r in writable)
+        readable = tuple(resolve_path(r) for r in readable)
+        if clamp_to is not None:
+            writable = clamp_roots(writable, clamp_to)
+            readable = clamp_roots(readable, clamp_to)
+        # Symlink files on the operands' unresolved forms (shell only: fs
+        # targets arrive normalized). Without these the binary cannot even
+        # traverse `/tmp/x`-style operands on macOS — a loud, functionality-
+        # breaking regression G03 must not introduce.
+        links: list[Path] = []
+        if proposal.tool == "shell.exec":
+            for operand in proposal.args.get("argv", [])[1:]:
+                if isinstance(operand, str) and operand.startswith("/"):
+                    links.extend(_mac_link_forms(Path(operand)))
         spec = SandboxSpec(
-            writable=tuple(dict.fromkeys((*self.spec.writable, *writable))),
-            readable=tuple(dict.fromkeys((*self.spec.readable, *readable))),
-            runtime=self.spec.runtime,
-            # The extension widens roots, never narrows denies: dropping the
-            # trusted-state denies on the one path that reaches outside the
-            # policy roots would be exactly backwards.
-            denied=self.spec.denied,
+            writable=writable,
+            readable=readable,
+            runtime=(*default_runtime_paths(), *package_path_entry()),
+            denied=self._trusted.sealed,
+            links=tuple(dict.fromkeys(links)),
+        )
+        check_roots(
+            self._trusted,
+            writable=spec.writable,
+            readable=spec.readable,
+            runtime=spec.runtime,
         )
         return Sandbox(self.backend, spec, self._trusted)
 
@@ -594,7 +814,8 @@ class SandboxedExecutor:
         job = json.dumps(
             {"proposal": proposal.as_dict(), "obligations": dict(obligations)}
         ).encode()
-        argv = [sys.executable, "-m", "safety_gate.sandbox_runner"]
+        argv = [_child_python(), *CHILD_PYTHON_FLAGS,
+               "-m", "safety_gate.sandbox_runner"]
         timeout = int(obligations.get("timeout_seconds", 0)) + EXEC_OVERHEAD_SECONDS
 
         try:

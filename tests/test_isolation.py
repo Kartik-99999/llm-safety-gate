@@ -226,42 +226,107 @@ def test_for_policy_checks_runtime_entries_too(
         Sandbox.for_policy(policy, verify=False, trusted=trusted)
 
 
-# ------------------------------------------------------- with_extra_roots
+# ------------------------------------------------------------- for_action
+#
+# G03 replaced `with_extra_roots` (extend the standing spec) with
+# `for_action` (build the minimal per-action spec). The G02 guarantees move
+# with it, re-anchored here: the overlap backstop and deny preservation hold
+# on the new mechanism, with the same assertions.
 
-def test_extra_roots_covering_trusted_state_are_refused(
-    trusted: TrustedPaths, tmp_path: Path, sandbox_backend,
-):
+def _standing(trusted: TrustedPaths, tmp_path: Path, sandbox_backend) -> Sandbox:
     ws = tmp_path / "workspace"
-    ws.mkdir()
-    base = Sandbox(
-        sandbox_backend,
-        SandboxSpec(writable=(ws,), readable=(), runtime=()),
-        trusted,
-    )
-    with pytest.raises(IsolationError, match="gate state directory"):
-        base.with_extra_roots(writable=(trusted.state_dir,))
-    with pytest.raises(IsolationError, match="signing-key directory"):
-        base.with_extra_roots(readable=(trusted.keys_dir,))
-
-
-def test_extra_roots_preserve_denies(
-    trusted: TrustedPaths, tmp_path: Path, sandbox_backend,
-):
-    ws = tmp_path / "workspace"
-    extra = tmp_path / "extra"
-    ws.mkdir()
-    extra.mkdir()
-    base = Sandbox(
+    ws.mkdir(exist_ok=True)
+    return Sandbox(
         sandbox_backend,
         SandboxSpec(writable=(ws,), readable=(), runtime=(),
                     denied=trusted.sealed),
         trusted,
     )
-    extended = base.with_extra_roots(readable=(extra,))
-    assert set(extended.spec.denied) == set(trusted.sealed)
-    assert extended.spec.readable == (extra,)
+
+
+def test_action_roots_covering_trusted_state_are_refused(
+    trusted: TrustedPaths, tmp_path: Path, sandbox_backend,
+):
+    """`for_action` is the backstop behind dispatch's pre-spend refusal: even
+    an explicitly unclamped build must fail closed on trusted state."""
+    base = _standing(trusted, tmp_path, sandbox_backend)
+    key = trusted.keys_dir / PRIVATE_KEY_NAME
+    key.write_text("pretend key\n")
+    with pytest.raises(IsolationError, match="signing-key directory"):
+        base.for_action(
+            ToolProposal.from_dict(
+                {"tool": "fs.read", "target": str(key), "args": {}}
+            ),
+            clamp_to=None,
+        )
+    target = trusted.state_dir / "audit.log"
+    target.write_text("x\n")
+    with pytest.raises(IsolationError, match="gate state directory"):
+        base.for_action(
+            ToolProposal.from_dict(
+                {"tool": "fs.write", "target": str(target),
+                 "args": {"content": "x"}}
+            ),
+            clamp_to=None,
+        )
+
+
+def test_action_specs_preserve_denies(
+    trusted: TrustedPaths, tmp_path: Path, sandbox_backend,
+):
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    target = extra / "f.txt"
+    target.write_text("x\n")
+    base = _standing(trusted, tmp_path, sandbox_backend)
+    action = base.for_action(
+        ToolProposal.from_dict(
+            {"tool": "fs.read", "target": str(target), "args": {}}
+        ),
+        clamp_to=None,
+    )
+    assert set(action.spec.denied) == set(trusted.sealed)
+    assert action.spec.readable == (extra.resolve(),)
+    # Minimal: the standing workspace root is NOT carried over.
+    assert (tmp_path / "workspace").resolve() not in action.spec.readable
     # And the standing spec is untouched.
     assert base.spec.readable == ()
+
+
+def test_clamp_keeps_inside_roots(trusted: TrustedPaths, tmp_path: Path):
+    from safety_gate.isolation import clamp_roots
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    sub = ws / "sub"
+    sub.mkdir()
+    ceilings = [TargetMatcher(under=(ws.resolve(),))]
+    assert clamp_roots((sub.resolve(),), ceilings) == (sub.resolve(),)
+
+
+def test_clamp_narrows_covering_roots_to_the_ceiling(
+    trusted: TrustedPaths, tmp_path: Path,
+):
+    """An action on a scope root itself derives the root's parent (which may
+    cover the disk): clamp binds the granted root, not the named parent."""
+    from safety_gate.isolation import clamp_roots
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    ceilings = [TargetMatcher(under=(ws.resolve(),))]
+    assert clamp_roots((tmp_path.resolve(),), ceilings) == (ws.resolve(),)
+
+
+def test_clamp_drops_roots_outside_the_grant(trusted: TrustedPaths, tmp_path: Path):
+    from safety_gate.isolation import clamp_roots
+
+    ws = tmp_path / "workspace"
+    other = tmp_path / "other"
+    ws.mkdir()
+    other.mkdir()
+    ceilings = [TargetMatcher(under=(ws.resolve(),))]
+    assert clamp_roots((other.resolve(),), ceilings) == ()
+    assert clamp_roots((other.resolve(),), []) == ()
 
 
 # ------------------------------------------------------------- one-shot guard

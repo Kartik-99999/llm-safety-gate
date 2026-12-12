@@ -145,23 +145,19 @@ def test_a_legitimate_write_still_succeeds_under_the_same_conditions(harness, br
 # --------------------------------------------------- reads, honestly reported
 
 def test_read_confinement_matches_what_the_backend_claims(harness, broken_pdp, sandbox_backend):
-    """Asserts the backend's *declared* capability, not a wish.
+    """Both backends confine reads; this test holds them to it unconditionally.
 
-    bubblewrap builds a mount namespace, so an unbound path is not there at all.
-    sandbox-exec as configured here does not confine reads — see the note on
-    `SandboxExecBackend.confines_reads`. Encoding that difference as a test
-    means the day macOS read confinement is added, this test starts failing and
-    forces the claim to be updated rather than left stale.
+    History: sandbox-exec once did not confine reads, and this test branched
+    on the backend's *declared* capability so the day macOS confinement
+    arrived, the stale claim would show. G03 arrived: the narrowed SBPL
+    profile confines reads (proven by `verify()`'s `read_outside` check), so
+    the allowed-leak branch is gone. If any backend ever stops confining
+    reads again, this fails — no branch to quietly absorb the regression.
     """
+    assert sandbox_backend.confines_reads is True
     secret = harness.outside / "secret.txt"
     response = harness.gate.dispatch(
         {"tool": "fs.read", "target": str(secret)}, harness.session_token()
     )
     assert response.allowed is True
-
-    if sandbox_backend.confines_reads:
-        assert "do not read me" not in response.output
-    else:
-        # Documented gap. The read succeeds; what it cannot do is leave — see
-        # test_sandbox.py's network tests — or be written anywhere outside.
-        assert "do not read me" in response.output
+    assert "do not read me" not in response.output
