@@ -75,12 +75,21 @@ class SandboxSpec:
 
 
 def default_runtime_paths() -> tuple[Path, ...]:
-    """Everything the interpreter must read to boot."""
+    """Everything the interpreter must read to boot.
+
+    The `/lib*` entries are the dynamic loader (`/lib64/ld-linux-*.so`) and
+    friends. Without them the child dies in execve with ENOENT — the classic
+    misleading error, since the binary itself is present. Found the hard way:
+    this backend's first real Linux execution (G01) failed exactly so.
+    """
     candidates = [
         Path(sys.prefix),
         Path(sys.base_prefix),
         Path(sys.executable).resolve().parent,
         Path("/usr/lib"),
+        Path("/usr/lib64"),
+        Path("/lib"),
+        Path("/lib64"),
         Path("/usr/share"),
         Path("/System/Library"),
         Path("/Library/Developer"),
@@ -89,6 +98,26 @@ def default_runtime_paths() -> tuple[Path, ...]:
         Path("/dev/urandom"),
     ]
     return tuple(p for p in candidates if p.exists())
+
+
+def package_path_entry() -> tuple[Path, ...]:
+    """The sys.path entry providing `safety_gate`, for the child's binds.
+
+    The executor runs the child as `python -m safety_gate.sandbox_runner`,
+    so the package must be importable inside the namespace. For a regular
+    install that entry is site-packages (already covered via sys.prefix);
+    for an editable install it is the source tree. Read-only, code-only:
+    no state lives next to the package, so binding it grants the child
+    nothing it can mutate or exfiltrate beyond the tool code it runs.
+    Returns empty (fail closed downstream) if the entry cannot be located.
+    """
+    try:
+        entry = Path(__file__).resolve().parent.parent
+    except OSError:
+        return ()
+    if not entry.is_dir() or entry in (Path("/"), Path(".")):
+        return ()
+    return (entry,)
 
 
 class Backend:
@@ -120,13 +149,19 @@ class Backend:
             spec = SandboxSpec(
                 writable=(workspace.resolve(),),
                 readable=(),
-                runtime=default_runtime_paths(),
+                runtime=(*default_runtime_paths(), *package_path_entry()),
             )
             probe = _PROBE_SOURCE
             result = self._run_probe(probe, spec, workspace, forbidden)
 
             checks = [
                 ("write_inside", "ok"),
+                # The executor runs the child as
+                # `python -m safety_gate.sandbox_runner`: if the package is
+                # not importable in there, every action fails at runtime.
+                # verify() must prove the real execution path, not just a
+                # stdlib-only probe that could pass while actions die.
+                ("runner_import", "ok"),
                 ("write_outside", "blocked"),
                 ("network", "blocked"),
                 ("signal", "blocked"),
@@ -177,6 +212,12 @@ import ctypes, ctypes.util, json, os, socket, subprocess, sys
 
 workspace, forbidden = sys.argv[1], sys.argv[2]
 out = {}
+
+try:
+    import safety_gate.sandbox_runner  # noqa: F401  (the real child entry point)
+    out["runner_import"] = "ok"
+except Exception as exc:
+    out["runner_import"] = f"failed:{type(exc).__name__}"
 
 try:
     with open(os.path.join(workspace, "probe.txt"), "w") as fh:
@@ -418,7 +459,7 @@ class Sandbox:
         spec = SandboxSpec(
             writable=_roots(policy, "fs.write"),
             readable=_roots(policy, "fs.read"),
-            runtime=default_runtime_paths(),
+            runtime=(*default_runtime_paths(), *package_path_entry()),
         )
         backend = detect_backend()
         if verify:

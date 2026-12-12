@@ -138,14 +138,19 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
     escalations = EscalationStore(state / "escalations")
     spend = SpendLedger(state / "spent-grants")
 
-    from safety_gate.sandbox import SandboxSpec, default_runtime_paths, _roots
+    from safety_gate.sandbox import (
+        SandboxSpec,
+        _roots,
+        default_runtime_paths,
+        package_path_entry,
+    )
 
     sandbox = Sandbox(
         sandbox_backend,
         SandboxSpec(
             writable=_roots(policy, "fs.write"),
             readable=_roots(policy, "fs.read"),
-            runtime=default_runtime_paths(),
+            runtime=(*default_runtime_paths(), *package_path_entry()),
         ),
     )
     gate = PolicyEnforcementPoint(
