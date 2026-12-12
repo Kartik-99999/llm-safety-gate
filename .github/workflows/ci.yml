@@ -56,26 +56,6 @@ jobs:
       - name: Install system dependencies
         run: apt-get update -q && apt-get install -y -q bubblewrap git sudo
 
-      # TEMPORARY-G01: confirm namespaces + gate verify() work in here.
-      # Removed once G01 is green and the evidence is recorded.
-      - name: Diagnose sandbox prerequisites
-        run: |
-          set +e
-          uname -a
-          bwrap --version
-          unshare -U -m true; echo "unshare -U -m exit=$?"
-          bwrap --unshare-all -- true; echo "bwrap --unshare-all exit=$?"
-          python -c "
-          from safety_gate.sandbox import detect_backend, SandboxUnavailable
-          try:
-              b = detect_backend()
-              print('backend:', b.name)
-              b.verify()
-              print('verify: OK')
-          except SandboxUnavailable as exc:
-              print('verify FAILED:', exc)
-          "
-
       - name: Create non-root test user
         run: |
           useradd -m tester
@@ -86,6 +66,25 @@ jobs:
       # the way a deployment runs.
       - name: Install package
         run: su tester -c "cd '$GITHUB_WORKSPACE' && python -m venv .venv && .venv/bin/pip install -q -e '.[dev]'"
+
+      # TEMPORARY-G01: confirm namespaces + gate verify() work in here.
+      # Removed once G01 is green and the evidence is recorded.
+      - name: Diagnose sandbox prerequisites
+        run: |
+          su tester -c "cd '$GITHUB_WORKSPACE' && uname -a && bwrap --version && \
+            unshare -U -m true; echo \"unshare exit=\$?\"; \
+            bwrap --unshare-all --ro-bind / / -- true; echo \"bwrap exit=\$?\"; \
+            .venv/bin/python -c \"
+          from safety_gate.sandbox import detect_backend, SandboxUnavailable
+          try:
+              b = detect_backend()
+              print('backend:', b.name)
+              b.verify()
+              print('verify: OK')
+          except SandboxUnavailable as exc:
+              print('verify FAILED:', exc)
+          \""
+          exit 0
 
       - name: Run test suite
         run: su tester -c "cd '$GITHUB_WORKSPACE' && .venv/bin/python -m pytest -q -rs"
