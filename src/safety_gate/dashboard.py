@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import html
 import json
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -85,6 +85,9 @@ def summarize(
     hours: list[str] = []
     seen_hours: set[str] = set()
     lane_states: dict[str, Counter] = {lane: Counter() for lane in ALL_LANES}
+    # Bounded DURING iteration: appending every loud record and slicing at
+    # the end holds the whole loud history in memory (~GBs for a long log).
+    recent: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT)
 
     for record in log.records():
         summary.records += 1
@@ -121,7 +124,7 @@ def summarize(
                     summary.lane_fired[lane] += 1
 
             if body.get("loud"):
-                summary.recent_loud.append(
+                recent.append(
                     {
                         "seq": record.get("seq"),
                         "ts": record.get("ts", ""),
@@ -150,7 +153,7 @@ def summarize(
     summary.heat = dict(heat)
     summary.hours = hours
     summary.lane_states = lane_states
-    summary.recent_loud = summary.recent_loud[-MAX_RECENT:][::-1]
+    summary.recent_loud = list(recent)[::-1]
     return summary
 
 

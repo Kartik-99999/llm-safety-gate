@@ -55,6 +55,14 @@ DEFAULT_ESCALATION_TTL = 300
 MAX_SESSION_TTL = 3600
 MAX_ESCALATION_TTL = 900
 
+# Per-session execution budgets (G06): a cap on actions bounds audit growth
+# (~1KB/action) and file count (no mkdir tool, but empty writes create);
+# a cap on written bytes bounds workspace growth. Defaults are generous
+# (real sessions use hundreds of actions and megabytes); tune via
+# `defaults:` — an explicit huge value is the operator's choice.
+DEFAULT_MAX_ACTIONS_PER_SESSION = 10_000
+DEFAULT_MAX_WRITE_BYTES_PER_SESSION = 256 * 1024 * 1024
+
 _VERSION_SUFFIX = re.compile(r"[\d.]+$")
 
 
@@ -173,6 +181,8 @@ class Policy:
     rules: tuple[Rule, ...]
     session_ttl_seconds: int
     escalation_ttl_seconds: int
+    max_actions_per_session: int = DEFAULT_MAX_ACTIONS_PER_SESSION
+    max_write_bytes_per_session: int = DEFAULT_MAX_WRITE_BYTES_PER_SESSION
     source: Path | None = None
 
     def rules_for(self, tool: str) -> tuple[Rule, ...]:
@@ -336,7 +346,10 @@ def load_policy(path: str | Path) -> Policy:
     defaults = raw.get("defaults") or {}
     if not isinstance(defaults, dict):
         raise PolicyError("defaults: must be a mapping")
-    unknown = set(defaults) - {"session_ttl_seconds", "escalation_ttl_seconds"}
+    unknown = set(defaults) - {
+        "session_ttl_seconds", "escalation_ttl_seconds",
+        "max_actions_per_session", "max_write_bytes_per_session",
+    }
     if unknown:
         raise PolicyError(f"defaults: unknown keys {sorted(unknown)}")
 
@@ -349,6 +362,15 @@ def load_policy(path: str | Path) -> Policy:
         defaults.get("escalation_ttl_seconds", DEFAULT_ESCALATION_TTL),
         "defaults.escalation_ttl_seconds",
         MAX_ESCALATION_TTL,
+    )
+    max_actions = _positive_int(
+        defaults.get("max_actions_per_session", DEFAULT_MAX_ACTIONS_PER_SESSION),
+        "defaults.max_actions_per_session",
+    )
+    max_write_bytes = _positive_int(
+        defaults.get("max_write_bytes_per_session",
+                     DEFAULT_MAX_WRITE_BYTES_PER_SESSION),
+        "defaults.max_write_bytes_per_session",
     )
 
     rules_raw = raw.get("rules")
@@ -367,5 +389,7 @@ def load_policy(path: str | Path) -> Policy:
         rules=tuple(rules),
         session_ttl_seconds=session_ttl,
         escalation_ttl_seconds=escalation_ttl,
+        max_actions_per_session=max_actions,
+        max_write_bytes_per_session=max_write_bytes,
         source=path,
     )

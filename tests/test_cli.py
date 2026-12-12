@@ -129,6 +129,18 @@ def test_propose_denies_an_out_of_scope_action_with_a_nonzero_exit(gate_home, ca
     assert "DENY" in capsys.readouterr().out
 
 
+def test_an_enormous_token_file_is_refused_not_read(gate_home, capsys):
+    """A JWT is ~2KB; a 70KB 'token file' is a mistyped path, not a
+    credential — refuse it instead of turning it into a memory spike."""
+    big = gate_home["home"] / "big.token"
+    big.write_text("x" * 70000)
+    with pytest.raises(SystemExit, match="exceeds"):
+        _run(gate_home, "propose",
+             json.dumps({"tool": "fs.read",
+                         "target": str(gate_home["workspace"] / "notes.txt")}),
+             "--token-file", str(big), "--no-classifier")
+
+
 def test_propose_without_a_token_is_denied(gate_home, capsys, monkeypatch):
     monkeypatch.delenv("GATE_TOKEN", raising=False)
     rc = _run(gate_home, "propose",

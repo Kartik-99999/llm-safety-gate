@@ -36,6 +36,7 @@ class DenyReason(str, Enum):
     GRANT_EXPIRED = "grant_expired"
     GRANT_SPENT = "grant_spent"
     GRANT_REVOKED = "grant_revoked"      # operator pulled this session/grant
+    SESSION_BUDGET_EXHAUSTED = "session_budget_exhausted"  # out of actions/bytes; mint a new session
     DIGEST_MISMATCH = "digest_mismatch"
     NORMALIZATION_FAILED = "normalization_failed"
     INTERNAL_ERROR = "internal_error"          # fail-closed catch-all

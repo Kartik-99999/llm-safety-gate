@@ -42,6 +42,7 @@ from typing import Any, Mapping
 from . import audit as audit_mod
 from . import tools as tool_registry
 from .audit import AuditLog
+from .budgets import SessionBudget
 from .decision import Decision, DenyReason, Effect, deny
 from .escalation import EscalationStore, Ticket
 from .interpreter.jailbreak import Signal, not_consulted
@@ -183,6 +184,7 @@ class PolicyEnforcementPoint:
         executor: SandboxedExecutor | None = None,
         sandbox_error: str | None = None,
         revocations: RevocationList | None = None,
+        budget: SessionBudget | None = None,
         *,
         trusted: TrustedPaths,
     ):
@@ -200,6 +202,9 @@ class PolicyEnforcementPoint:
         # Operator-pulled sessions/grants. None (tests, mostly) means no list
         # to check; from_paths always wires the real one.
         self._revocations = revocations
+        # Per-session action/byte budgets. None means unenforced;
+        # from_paths always wires the real one.
+        self._budget = budget
         # The only thing that executes anything. None means no verified
         # sandbox: the gate then denies actions rather than running them
         # unconfined. `sandbox_error` carries the reason so the denial explains
@@ -251,6 +256,7 @@ class PolicyEnforcementPoint:
             executor=executor,
             sandbox_error=sandbox_error,
             revocations=RevocationList(state / "revoked-grants"),
+            budget=SessionBudget(state / "session-budget"),
             trusted=trusted,
         )
 
@@ -375,6 +381,31 @@ class PolicyEnforcementPoint:
                 raw=raw_proposal,
                 signals=resolved,
             )
+
+        # 3b. Spend from the session's execution budget before deciding.
+        #     Atomic check-and-reserve: one action slot plus the proposed
+        #     write's bytes. Denied actions spend too — denials write audit
+        #     records, and the audit log is one of the resources this
+        #     bounds. Reserved-but-unexecuted budget over-counts (a crash
+        #     between here and the tool, a failed write): bounded by one
+        #     action, and the fail-closed direction for a budget.
+        if self._budget is not None:
+            write_bytes = 0
+            if proposal.tool == "fs.write":
+                write_bytes = int(proposal.args.get("content_bytes", 0))
+            exhausted = self._budget.try_reserve(
+                grant.session_id, write_bytes,
+                self.policy.max_actions_per_session,
+                self.policy.max_write_bytes_per_session,
+            )
+            if exhausted is not None:
+                return self._refuse(
+                    deny(DenyReason.SESSION_BUDGET_EXHAUSTED, exhausted),
+                    session_id=grant.session_id,
+                    proposal=proposal,
+                    raw=raw_proposal,
+                    signals=resolved,
+                )
 
         # 4. The deterministic check. Note it never sees `resolved` — the PDP
         #    is a pure function of policy, grant and proposal, and adding a

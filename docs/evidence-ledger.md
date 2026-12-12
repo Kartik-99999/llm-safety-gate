@@ -605,3 +605,49 @@ Audit 2026-12-12 (code-read + probes; implementation not started):
   (a D-state wedged child outlives userspace anyway; an untestable
   branch in the kill path is worse than the corner); relative-escape
   binds (pre-existing G03 shape, unchanged).
+
+## G06 — Resource containment: IN PROGRESS (implementation complete, CI pending)
+
+- B1 shipped (`tools/shell._communicate_bounded`): selector-drained
+  stdout/stderr, non-blocking, 0.1s quantum against a monotonic
+  deadline. Either stream crossing 64K SIGKILLs the group at once;
+  memory held ≤ ~2×(cap+chunk) regardless of child output. Capped =
+  failure (`output_capped`, "process killed"), like timeout — the old
+  post-hoc truncation (buffer everything, then slice + still-ok) is
+  gone with `_cap`. Timeout path preserved (deadline → killpg →
+  timed_out), children reaped on every exit.
+- B2 shipped (`EFFECTIVE_MAX_BYTES` = 16 MiB, clamped in all three
+  limit paths): decisions, obligations, and denial text all see the
+  ceiling. A 20MB file under a 1GB-cap rule executes and truncates at
+  exactly 16 MiB (proven); writes past it were already impossible via
+  the 1MB proposal bound.
+- B3 shipped (`budgets.py` + PEP step 3b + policy `defaults:` keys +
+  `SESSION_BUDGET_EXHAUSTED`, not in ESCALATABLE): atomic flock
+  check-and-reserve of one action + proposed write bytes, before the
+  PDP (denials spend: they write audit records). Over-counts on
+  failure/crash (fail-closed, bounded by one action). Ledger names
+  hashed unless path-safe; corrupt records reset (trusted state);
+  week-idle files pruned best-effort. Defaults 10k actions / 256 MiB.
+- B4 shipped (`rlimits.py` leaf + preexec on executor and tool Popen):
+  FSIZE 256M + NPROC 512/1024 + CPU timeout+30/+60 both platforms, AS
+  512M soft Linux-only (macOS refuses the set — probed). NPROC sized
+  for uid-wide counting (64 would brick busy desktops — caught in
+  design, not in CI). Best-effort per limit; a getrlimit-echo test
+  pins application on every CI platform.
+- B5 shipped: token-file 64KB cap (SystemExit, same shape as read
+  errors); dashboard `recent_loud` deque(maxlen=25) during iteration
+  (tracemalloc test: 3000 loud records peak < 1MB vs ~2MB before).
+- Import-graph tests still green: rlimits/schemas leaves add no edges
+  into trusted modules from child-side roots.
+
+Tests: `tests/test_g06_resources.py` (14: stdout flood with elapsed
+tripwire, helper direct (both streams + clean exit + timeout +
+reaping on all), grandchild cleanup via pid files, rlimit echo both
+platforms, PDP clamp, 16MB truncation dispatch, action/byte budget
+exhaustion + no-ticket, denials-spend, traversal naming, corrupt
+reset, idle prune, policy key parse/validate, dashboard tracemalloc);
+`test_cli.py` +1 (token-file cap). First kill-path tests the suite
+ever had (none existed).
+
+- Local: `pytest -q` exit 0, `444 passed, 24 skipped` (was 429/24:
+  +14 G06, +1 CLI). Skips unchanged (22 model + 2 platform).

@@ -45,6 +45,8 @@ from . import audit as audit_mod
 
 DEFAULT_HOME = Path(os.environ.get("GATE_HOME", ".gate"))
 
+TOKEN_FILE_MAX_BYTES = 65_536
+
 POLICY_TEMPLATE = """\
 # Policy ceiling for the local LLM safety gate.
 #
@@ -62,6 +64,11 @@ defaults:
   session_ttl_seconds: 900
   # How long a human-approved one-shot escalation stays usable.
   escalation_ttl_seconds: 300
+  # Per-session execution budgets: actions bound audit growth (~1KB each)
+  # and file count; written bytes bound workspace growth. Denied actions
+  # spend budget too (denials are logged). Mint a new session for more.
+  max_actions_per_session: 10000
+  max_write_bytes_per_session: 268435456
 
 rules:
   - id: read-workspace
@@ -248,16 +255,24 @@ def _token_from(args: argparse.Namespace) -> str:
 
     `--token` puts the bearer credential in argv, visible to `ps` for the
     lifetime of the process. `--token-file` (or $GATE_TOKEN) avoids that;
-    the file is read once and never logged.
+    the file is read once and never logged. Read bounded: a JWT is ~2KB,
+    so anything past 64KB is not a token and must not become a memory
+    spike on a mistyped path.
     """
     if args.token:
         return args.token
     token_file = getattr(args, "token_file", None)
     if token_file:
         try:
-            return Path(token_file).read_text().strip()
+            with open(token_file, "rb") as fh:
+                data = fh.read(TOKEN_FILE_MAX_BYTES + 1)
         except OSError as exc:
             raise SystemExit(f"cannot read --token-file: {exc}")
+        if len(data) > TOKEN_FILE_MAX_BYTES:
+            raise SystemExit(
+                f"--token-file exceeds the {TOKEN_FILE_MAX_BYTES}-byte limit: "
+                "not a token file")
+        return data.decode("utf-8", errors="replace").strip()
     return os.environ.get("GATE_TOKEN", "")
 
 

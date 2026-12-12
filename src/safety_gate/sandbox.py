@@ -58,6 +58,7 @@ from .isolation import (
     policy_roots,
     resolve_path,
 )
+from .rlimits import child_limits
 from .schemas import shell_operand_paths
 
 SELF_TEST_TIMEOUT = 20
@@ -843,6 +844,9 @@ class SandboxedExecutor:
                 # old code used subprocess.run, whose timeout kills only the
                 # process it spawned.
                 start_new_session=True,
+                # Same kernel backstops as the tool layer; the limits
+                # inherit through the sandbox wrapper into the runner.
+                preexec_fn=child_limits(timeout),
             )
         except OSError as exc:
             # Could not even start the sandbox. Fail closed: report failure,

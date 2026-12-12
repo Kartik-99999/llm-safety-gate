@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from safety_gate.audit import AuditLog
+from safety_gate.budgets import SessionBudget
 from safety_gate.escalation import EscalationStore
 from safety_gate.isolation import TrustedPaths
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
@@ -185,6 +186,7 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
         spend_ledger=spend,
         escalations=escalations,
         revocations=RevocationList(state / "revoked-grants"),
+        budget=SessionBudget(state / "session-budget"),
         trusted=trusted,
     )
     return Harness(

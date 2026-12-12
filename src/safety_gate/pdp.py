@@ -37,6 +37,20 @@ DEFAULT_LIMITS: dict[str, int] = {
     "timeout_seconds": 30,
 }
 
+# Hard ceiling on any effective max_bytes, however generous the policy. A
+# single read lands wholly in memory (child buffer + JSON + parent copy),
+# so the policy value is a memory budget whether the operator meant it or
+# not — 16 MiB bounds the transient to survivable. Reads past it truncate
+# (their size is unknowable up front, so they cannot deny); writes past
+# it are already refused earlier by the 1 MiB proposal bound.
+EFFECTIVE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _clamp(key: str, value: int) -> int:
+    if key == "max_bytes":
+        return min(value, EFFECTIVE_MAX_BYTES)
+    return value
+
 # Which limits the PEP has to enforce at execution time rather than the PDP
 # being able to settle up front (a file's size is not known from the proposal;
 # a subprocess's runtime obviously is not either).
@@ -241,7 +255,7 @@ def _effective_limits(
         default = DEFAULT_LIMITS[key]
         rule_ceiling = max(r.args.get(key, default) for r in rules)
         scope_ceiling = max(s.args.get(key, rule_ceiling) for s in scopes)
-        limits[key] = min(rule_ceiling, scope_ceiling)
+        limits[key] = _clamp(key, min(rule_ceiling, scope_ceiling))
     return limits
 
 
@@ -261,7 +275,7 @@ def _rule_limits(
         default = DEFAULT_LIMITS[key]
         rule_value = rule.args.get(key, default)
         scope_best = max(s.args.get(key, rule_value) for s in scopes)
-        limits[key] = min(rule_value, scope_best)
+        limits[key] = _clamp(key, min(rule_value, scope_best))
     return limits
 
 
@@ -280,7 +294,7 @@ def _pair_limits(
     for key in ARG_CONSTRAINTS[tool]:
         default = DEFAULT_LIMITS[key]
         rule_value = rule.args.get(key, default)
-        limits[key] = min(rule_value, scope.args.get(key, rule_value))
+        limits[key] = _clamp(key, min(rule_value, scope.args.get(key, rule_value)))
     return limits
 
 
