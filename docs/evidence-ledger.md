@@ -823,8 +823,12 @@ Audit 2026-12-12 (code-read + macOS probes; implementation not started):
   self-connect, host enumeration) fail as environment, never as
   backend verdicts. macOS EPERM-everywhere probed (file/signal/
   net/exec errno 1; missing file ENOENT; sysctl rc=-1/EPERM;
-  self-signal allowed). Linux ENOENT/ESRCH/ENETUNREACH are
-  mechanism-derived predictions — CI confirms. Probe pid/port moved
+  self-signal allowed). Linux file/signal predictions held in CI
+  (ENOENT/ESRCH); network predicted ENETUNREACH but CI observed
+  ECONNREFUSED (run 48986616999 — loopback routes locally with
+  nothing answering in the empty namespace; sound with the parent
+  listener proof) and the code was corrected to the observation.
+  Probe pid/port moved
   to argv; `SAFETY_GATE_PROBE_PID` removed from the child env (was
   leaking the gate's parentage to every child).
 - D1 shipped (`Sandbox.verify_deployed` + `for_policy` wiring):

@@ -614,10 +614,17 @@ class BubblewrapBackend(Backend):
     # a path that was never bound is not merely unreadable, it is not there.
     confines_reads = True
     # Absence is the mechanism: unbound paths fail ENOENT; the private
-    # namespaces fail ESRCH (no such pid in here) and ENETUNREACH
-    # (loopback is down; there is no route anywhere).
+    # pid namespace fails ESRCH (no such pid in here). Network fails
+    # ECONNREFUSED: the probe dials loopback, which routes locally even
+    # with the namespace's interface down — and nothing answers there,
+    # because the live listener is in another namespace (proven live by
+    # the parent-side connect, which is what makes "refused" isolation
+    # data rather than absence data). Predicted ENETUNREACH from
+    # no-route reasoning; CI observed ECONNREFUSED (run 48986616999) —
+    # the observation wins, and it is robust either way: loopback up or
+    # down, the other namespace's listener is not there to answer.
     file_denial_errnos = frozenset({"ENOENT"})
-    net_denial_errnos = frozenset({"ENETUNREACH"})
+    net_denial_errnos = frozenset({"ECONNREFUSED"})
     signal_denial_errnos = frozenset({"ESRCH"})
 
     def __init__(self, executable: str):
