@@ -904,3 +904,43 @@ Audit 2026-12-12 (coverage run + probes; implementation not started):
   environment blockers, out of scope since G01 (offline suite is
   the gate). Real sandbox tests execute on both platforms every
   run (session backend fixture, not skipped).
+
+## G09 — Security testing: IMPLEMENTED (local green, CI pending)
+
+Batteries (136 new tests: 135 pass + 1 platform skip locally):
+`test_g09_properties.py` (18, hypothesis: token round-trips,
+budget arithmetic, redaction idempotence, checkpoint monotonicity),
+`test_g09_fuzz.py` (26: dispatch/loader/verifier totality + log-shape
+fuzz with cross-viewer agreement), `test_g09_faults.py` (52:
+OSError/codec/unreadable injection at every trust boundary +
+viewer pins), `test_g09_tools_direct.py` (10: tools outside the
+sandbox child, closing the parent-coverage blind spot),
+`test_g09_adversarial.py` (25: attacker-POV forgery, redaction
+limits, history-rewrite, dispatch totality), `test_concurrency.py`
++4 (revoke visibility, budget exactness, checkpoint atomicity),
+`test_g08_verification.py` +1. `hypothesis>=6` added to dev extras;
+`conftest.py` gains `make_stub_gate`/`stub_gate`.
+
+Product bugs found BY the batteries (each failing-then-passing):
+F1 ledger faults (missing→empty TTL-bounded, undecodable→salvage,
+unrecordable→fail closed); symlink-loop RuntimeError escaping
+normalize; ticket list/load TypeError on non-mapping JSON;
+checkpoint-save fixed-tmp race; repair CR-split non-convergence;
+verify AttributeError on non-dict lines; the viewer family —
+`is_viewable_record`/`as_mapping` shared predicate, nested-guard
+hardening (decision/proposal/signals/flags/checkpoint leaves,
+effect format, flag join, ts escape), tolerant `scan()` reader
+(binary per-line decode; strict `records()` kept for forensics),
+verify RecursionError on pathological nesting.
+
+Pinned, not fixed (documented limits): unknown-tool normalize
+passthrough (PDP denies by name); redaction precision-over-recall
+(lowercase PEM, depth>8, bare keys); tokens are bearers.
+
+- Local: `pytest -q` exit 0, `627 passed, 25 skipped` (was
+  492/24). The +1 skip is `test_g09_faults.py:118` (`/dev/full`,
+  Linux-only — macOS has no /dev/full; must RUN on Linux CI).
+  Coverage (src): 90% (379/3776 missed); dashboard 100%.
+  Remaining misses are the audited blind spots (child-executed
+  tool legs, Linux-only lines on this mac leg, model lane).
+- CI: pending (commit SHA + run number recorded on green).

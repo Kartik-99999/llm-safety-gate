@@ -25,7 +25,9 @@ import fcntl
 import hashlib
 import json
 import os
+import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -63,6 +65,34 @@ def record_hash(record: dict[str, Any]) -> str:
     """Hash of everything except the hash field itself."""
     material = {k: v for k, v in record.items() if k != "hash"}
     return hashlib.sha256(canonical(material).encode("utf-8")).hexdigest()
+
+
+def is_viewable_record(candidate: Any) -> bool:
+    """Top-level shape gate shared by the viewers (dashboard, tail).
+
+    True only for the shape `append()` emits: a mapping with a `str`
+    event, a mapping body, an `int` seq, and a `str` ts. `verify()`
+    judges the CHAIN; this judges whether a parsed line can be tallied
+    and rendered without guessing — anything else is counted as
+    unreadable. Deliberately explicit (never a `TypeError` catch), so
+    a bug in a viewer body can never be swallowed and misreported as
+    a torn line.
+    """
+    return (
+        isinstance(candidate, Mapping)
+        and isinstance(candidate.get("event"), str)
+        and isinstance(candidate.get("body"), Mapping)
+        and isinstance(candidate.get("seq"), int)
+        and isinstance(candidate.get("ts"), str)
+    )
+
+
+def as_mapping(value: Any) -> Mapping[str, Any]:
+    """Nested-field guard for the viewers: `value` if it is a mapping,
+    otherwise an empty one. A tampered line can hold a writer-shaped
+    top level with adversarial leaves (`"decision": "x"`); per-field
+    degradation keeps the record viewable instead of crashing."""
+    return value if isinstance(value, Mapping) else {}
 
 
 @dataclass(frozen=True)
@@ -170,6 +200,42 @@ class AuditLog:
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
+    def scan(self) -> Iterator[tuple[int, Any]]:
+        """Tolerant reader for the viewers (dashboard, tail).
+
+        Yields `(lineno, parsed)` per non-blank line, with `parsed` set
+        to None for lines that do not decode — and keeps going past
+        them. `records()` stays strict (a forensic reader must not
+        silently skip evidence), but strictness is unusable for
+        skip-and-continue viewing: once a generator body raises, its
+        frame is dead and every record past the tear is lost.
+
+        Binary mode with a per-line decode: a torn multi-byte char
+        must poison only its own line, not the whole iteration (text
+        mode would raise from the file iterator itself, outside any
+        per-line try). `RecursionError` (pathological nesting) is a
+        per-line poison too.
+        """
+        if not self.path.exists():
+            return
+        with open(self.path, "rb") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            try:
+                for lineno, raw in enumerate(fh, start=1):
+                    if not raw.strip():
+                        continue
+                    try:
+                        text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        yield lineno, None
+                        continue
+                    try:
+                        yield lineno, json.loads(text)
+                    except (ValueError, RecursionError):
+                        yield lineno, None
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def verify(self) -> VerifyResult:
         """Walk the chain. Reports the first record where it breaks.
 
@@ -203,14 +269,21 @@ class AuditLog:
                             f"record {record.get('seq')} (line {lineno}) has been "
                             "edited: its contents do not match its own hash",
                         )
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, AttributeError) as exc:
+                    # AttributeError: the line parsed as JSON but is not a
+                    # mapping (`0`, `[]`, `"s"`) — AttributeError from .get,
+                    # reported like any other unreadable record.
                     return VerifyResult(False, count, None, f"line {lineno}: {exc}")
                 expected_prev = str(record["hash"])
                 expected_seq += 1
                 count += 1
-        except (ValueError, UnicodeDecodeError, OSError) as exc:
+        except (ValueError, UnicodeDecodeError, OSError,
+                RecursionError) as exc:
             # Raised by the reader itself (a torn or non-JSON line), outside
-            # any single record's field checks.
+            # any single record's field checks. RecursionError: pathological
+            # nesting (`[[[[...`) exhausts the JSON parser's stack — still
+            # just an unreadable line, never a crash ("never raises on log
+            # content" is this method's documented contract).
             return VerifyResult(
                 False, count, None,
                 f"line {lineno + 1}: unreadable record ({exc}); "
@@ -240,8 +313,16 @@ class AuditLog:
                 if not raw.strip():
                     return VerifyResult(True, 0, None, "log is empty — nothing to repair")
                 # Bytes throughout: decoding and re-encoding could shift the
-                # truncation point on non-UTF-8 content.
-                blines = raw.splitlines(keepends=True)
+                # truncation point on non-UTF-8 content. Split on \n ONLY,
+                # like the line reader in verify(): splitlines() also
+                # splits \r, which would make repair see fragments where
+                # verify sees lines — including a whitespace-only final
+                # fragment it mistakes for "nothing to repair" while the
+                # log still fails to verify.
+                parts = raw.split(b"\n")
+                blines = [p + b"\n" for p in parts[:-1]]
+                if parts[-1]:
+                    blines.append(parts[-1])
                 try:
                     if blines[-1].strip():
                         json.loads(blines[-1])
@@ -392,14 +473,27 @@ class CheckpointStore:
             ) from exc
 
     def save(self, checkpoint: "Checkpoint") -> None:
-        tmp = self.path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(checkpoint.as_dict(), fh, indent=2, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
-        fsync_dir(self.path)
+        # A *unique* temp name, same as the ticket store: a shared one
+        # races with itself when two checkpoints run together (cron +
+        # operator), and the loser fails with ENOENT on a file it
+        # thought it owned. Last writer wins; the file always parses.
+        fd, tmp = tempfile.mkstemp(
+            dir=str(self.path.parent), prefix=f".{self.path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(checkpoint.as_dict(), fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            fsync_dir(self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def sign_head(log: "AuditLog", private_key: Any) -> Checkpoint:
@@ -447,6 +541,8 @@ def latest_attestation(records: list[dict[str, Any]]) -> "Checkpoint | None":
     """
     best: Checkpoint | None = None
     for record in records:
+        if not isinstance(record, dict):
+            continue
         if record.get("event") != EVENT_CHECKPOINT:
             continue
         raw = record.get("body", {}).get("checkpoint", {})
@@ -476,6 +572,11 @@ def verify_checkpoint(
     truncation detection while verify kept exiting 0. Now it fails: the only
     log that verifies without a checkpoint is an empty one, which has nothing
     to attest to.
+
+    Precondition: the chain verifies first. On a log with unreadable lines
+    this raises ValueError from the reader rather than reporting — chain
+    integrity is `AuditLog.verify`'s job, and `cmd_audit verify` orders
+    the two checks accordingly.
     """
     if checkpoint is None:
         count = sum(1 for _ in log.records())
@@ -504,6 +605,12 @@ def verify_checkpoint(
         )
 
     at = records[checkpoint.seq - 1]
+    if not isinstance(at, dict):
+        return VerifyResult(
+            False, len(records), checkpoint.seq,
+            f"record {checkpoint.seq} is not a mapping — the log was "
+            "tampered with below the checkpoint",
+        )
     if str(at.get("hash")) != checkpoint.hash:
         return VerifyResult(
             False, len(records), checkpoint.seq,

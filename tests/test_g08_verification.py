@@ -136,6 +136,20 @@ def test_missing_check_report_fails_as_a_broken_probe(monkeypatch, tmp_path):
         backend.check_confinement(_spec(tmp_path), None)  # type: ignore[arg-type]
 
 
+def test_verify_reports_a_dead_network_control_as_environment(sandbox_backend,
+                                                             monkeypatch):
+    """If loopback itself is broken, verify() refuses with a control
+    failure — an environment verdict, never a backend verdict."""
+    import socket as socket_mod
+
+    def _dead(*args, **kwargs):
+        raise OSError("simulated loopback failure")
+
+    monkeypatch.setattr(socket_mod, "socket", _dead)
+    with pytest.raises(SandboxUnavailable, match="control failed"):
+        sandbox_backend.verify()
+
+
 def test_sibling_and_forbidden_are_independently_denied_fixtures(
         sandbox_backend, tmp_path):
     """Both non-allowed dirs report denials with refusal errnos — two

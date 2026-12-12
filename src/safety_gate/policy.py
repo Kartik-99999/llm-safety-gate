@@ -320,6 +320,8 @@ def load_policy(path: str | Path) -> Policy:
         mode = stat.S_IMODE(os.stat(path).st_mode)
     except FileNotFoundError as exc:
         raise PolicyError(f"policy file not found: {path}") from exc
+    except OSError as exc:
+        raise PolicyError(f"cannot stat policy file {path}: {exc}") from exc
     if mode & 0o022:
         raise PolicyError(
             f"policy file {path} is group/other-writable (mode {mode:04o}): "
@@ -332,6 +334,11 @@ def load_policy(path: str | Path) -> Policy:
         raise PolicyError(f"policy file not found: {path}") from exc
     except yaml.YAMLError as exc:
         raise PolicyError(f"policy file is not valid YAML: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # Unreadable or non-UTF8 bytes: fatal like any other policy
+        # problem, and as a PolicyError like them — never a bare codec
+        # or permission traceback out of startup.
+        raise PolicyError(f"cannot read policy file {path}: {exc}") from exc
 
     if not isinstance(raw, dict):
         raise PolicyError("policy file must contain a mapping at the top level")

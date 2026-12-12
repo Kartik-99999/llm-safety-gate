@@ -21,7 +21,9 @@ from .audit import (
     AuditLog,
     CheckpointError,
     CheckpointStore,
+    as_mapping,
     attest_head,
+    is_viewable_record,
     sign_head,
     verify_checkpoint,
 )
@@ -554,15 +556,34 @@ def cmd_audit(args: argparse.Namespace) -> int:
         print(f"checkpoint: record {checkpoint.seq} signed; new chain continues it")
         return 0
 
-    records = list(log.records())
+    # Tolerant like the dashboard: tail is a viewer, not a verifier.
+    # Unreadable lines are skipped with a warning, not a traceback —
+    # `gate audit verify` is the command that judges integrity. scan()
+    # (not records()) so records past a mid-log tear still show, and
+    # the shared shape predicate so both viewers agree on what a
+    # record is.
+    records = []
+    skipped = 0
+    for _lineno, record in log.scan():
+        if record is None or not is_viewable_record(record):
+            skipped += 1
+            continue
+        records.append(record)
+    if skipped:
+        print(f"log contains {skipped} unreadable line(s); showing what "
+              f"parsed — run `gate audit verify` for the verdict",
+              file=sys.stderr)
     for record in records[-args.n :]:
         body = record["body"]
         marker = "!" if body.get("loud") else " "
         summary = ""
         if record["event"] == audit_mod.EVENT_DECISION:
-            decision = body.get("decision", {})
-            proposal = body.get("proposal", {})
-            summary = (f"{decision.get('effect','?'):<5} {decision.get('reason','')} "
+            # Nested leaves bypass the top-level gate: degrade per
+            # field rather than crash on tampered shapes.
+            decision = as_mapping(body.get("decision"))
+            proposal = as_mapping(body.get("proposal"))
+            summary = (f"{str(decision.get('effect','?')):<5} "
+                       f"{decision.get('reason','')} "
                        f"{proposal.get('tool','')} {proposal.get('target','')}")
         elif record["event"] == audit_mod.EVENT_EXECUTION:
             summary = f"ok={body.get('ok')} {json.dumps(body.get('summary', {}))[:120]}"
@@ -571,7 +592,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         elif record["event"] == audit_mod.EVENT_SESSION:
             summary = f"{body.get('action')} {body.get('session_id')}"
         elif record["event"] == audit_mod.EVENT_CHECKPOINT:
-            attested = body.get("checkpoint", {})
+            attested = as_mapping(body.get("checkpoint"))
             summary = f"attested head {attested.get('seq')}"
         print(f"{marker} {record['seq']:>4}  {record['ts']}  "
               f"{record['event']:<10} {summary}")

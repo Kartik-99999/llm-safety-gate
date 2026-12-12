@@ -111,7 +111,13 @@ def _normalize_path_tool(proposal: ToolProposal) -> ToolProposal:
     # strict=False so a not-yet-existing file can still be a write target;
     # the components that do exist are still resolved, so a symlinked parent
     # directory cannot smuggle the path outside an allowlisted root.
-    resolved = raw.resolve()
+    # Wrapped like the shell branch: a symlink loop raises RuntimeError,
+    # and only NormalizationError may escape this function.
+    try:
+        resolved = raw.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise NormalizationError(
+            f"target {proposal.target!r} does not resolve: {exc}") from exc
 
     # resolve() sees symlinks, not hardlinks: a hardlink inside the workspace
     # to an inode outside it reads and writes straight through every path
@@ -184,7 +190,11 @@ def _normalize_shell(proposal: ToolProposal) -> ToolProposal:
 
     cwd = proposal.args.get("cwd")
     if cwd is not None:
-        cwd_path = _require_absolute(cwd, "args.cwd").resolve()
+        try:
+            cwd_path = _require_absolute(cwd, "args.cwd").resolve()
+        except (OSError, RuntimeError) as exc:
+            raise NormalizationError(
+                f"args.cwd {cwd!r} does not resolve: {exc}") from exc
         if not cwd_path.is_dir():
             raise NormalizationError(f"args.cwd {cwd_path} is not a directory")
         cwd = str(cwd_path)

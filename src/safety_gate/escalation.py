@@ -164,14 +164,24 @@ class EscalationStore:
         path = self._path(ticket_id)
         if not path.exists():
             return None
-        return Ticket.from_dict(json.loads(path.read_text()))
+        # Corrupt reads as absent, like list() skipping corrupt files: an
+        # operator command (show/approve/reject) must report "no such
+        # ticket", never traceback on damaged state. The file stays on
+        # disk for forensics; nothing here deletes evidence.
+        try:
+            return Ticket.from_dict(json.loads(path.read_text()))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def list(self, status: str | None = None) -> list[Ticket]:
         out: list[Ticket] = []
         for path in sorted(self.dir.glob("esc-*.json")):
             try:
                 ticket = Ticket.from_dict(json.loads(path.read_text()))
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError, TypeError):
+                # TypeError: valid JSON that is not a mapping (a bare
+                # `0` or `"x"`) — from_dict subscripts it. Skipped like
+                # any other malformed entry, never fatal.
                 continue
             if status is None or ticket.status == status:
                 out.append(ticket)

@@ -70,7 +70,16 @@ class SessionBudget:
         otherwise the denial detail and nothing was spent."""
         path = self.directory / _filename(session_id)
         self._prune()
-        with open(path, "a+", encoding="utf-8") as fh:
+        try:
+            fh = open(path, "a+", encoding="utf-8")
+        except OSError as exc:
+            # Cannot account, so cannot allow: fail closed with a denial,
+            # never a traceback out of dispatch. (A corrupt-but-readable
+            # record resets below instead — trusted state, operator-owned;
+            # an unreadable store is the harder failure.)
+            return (f"session budget store unavailable ({exc}); refusing "
+                    f"to act without accounting")
+        with fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
                 fh.seek(0)
@@ -97,6 +106,9 @@ class SessionBudget:
                 os.fsync(fh.fileno())
                 fsync_dir(path)
                 return None
+            except OSError as exc:
+                return (f"session budget store unavailable ({exc}); "
+                        f"refusing to act without accounting")
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
