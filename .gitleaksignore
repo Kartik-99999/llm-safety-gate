@@ -1,0 +1,11 @@
+# Gitleaks ignore list: fingerprints of PROVEN false positives. Each was
+# inspected (see evidence ledger G10): fake test fixtures + one scanner FP.
+# Format is commit:file:rule:line — a line move re-fires the finding, which
+# is intentional: regenerate with
+#   gitleaks detect --source . --report-format json | jq -r '.[].Fingerprint'
+# and re-verify every entry before appending. Never paste blindly.
+82511cc9eb04b7b4ef20334e982e76bc5c215f92:tests/test_g09_adversarial.py:jwt:28
+3373e4719df452986e91d123f4521a86225b1aea:tests/test_g07_integrity.py:private-key:58
+3373e4719df452986e91d123f4521a86225b1aea:tests/test_g07_integrity.py:jwt:56
+c61a0bea5f9026a6f08001d8c2584c60126c0811:src/safety_gate/cli.py:generic-api-key:333
+17d1d767bf1bcbfeba9ec800951c70abce117906:src/safety_gate/cli.py:generic-api-key:307
