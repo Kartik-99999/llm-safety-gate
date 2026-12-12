@@ -66,7 +66,9 @@ class InterpreterClient:
         if not isinstance(text, str) or not text.strip():
             return Signal(score=0.0, label=BENIGN, model="none")
 
-        request = urllib.request.Request(
+        # Operator-configured classifier endpoint (default loopback);
+        # fail-closed to not_consulted on any error (S310).
+        request = urllib.request.Request(  # noqa: S310
             f"{self.endpoint}/classify",
             data=json.dumps({"text": text}).encode(),
             headers={"Content-Type": "application/json"},

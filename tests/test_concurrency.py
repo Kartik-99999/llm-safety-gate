@@ -21,8 +21,6 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
-
 from safety_gate.audit import AuditLog
 from safety_gate.decision import DenyReason
 from safety_gate.escalation import PENDING
@@ -184,8 +182,16 @@ def test_concurrent_checkpoint_saves_stay_parseable(tmp_path):
     must always parse (atomic replace) and the chain must stay intact. A
     file-behind-log outcome reports rollback — the documented crash
     semantic, healed by re-running — and nothing else."""
-    from safety_gate.audit import CheckpointStore, attest_head, verify_checkpoint
-    from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
+    from safety_gate.audit import (
+        CheckpointStore,
+        attest_head,
+        verify_checkpoint,
+    )
+    from safety_gate.keys import (
+        ensure_keypair,
+        load_private_key,
+        load_public_key,
+    )
 
     key_dir = tmp_path / "keys"
     ensure_keypair(key_dir)

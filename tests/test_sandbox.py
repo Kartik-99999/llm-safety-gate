@@ -15,20 +15,15 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import ALLOWED_BIN
 
 from safety_gate.decision import DenyReason
 from safety_gate.normalize import normalize
 from safety_gate.proposal import ToolProposal
 from safety_gate.sandbox import (
-    Sandbox,
-    SandboxSpec,
     SandboxUnavailable,
-    SandboxedExecutor,
-    default_runtime_paths,
     detect_backend,
 )
-
-from conftest import ALLOWED_BIN
 
 CURL = "/usr/bin/curl"
 

@@ -17,8 +17,6 @@ silently hollowing it out.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 import safety_gate.pep as pep_mod
@@ -26,8 +24,6 @@ from safety_gate.decision import Decision, Effect
 from safety_gate.normalize import normalize
 from safety_gate.proposal import ToolProposal
 from safety_gate.sandbox import SandboxedExecutor
-
-from conftest import ALLOWED_BIN
 
 
 def _forced_allow(*_args, **_kwargs) -> Decision:

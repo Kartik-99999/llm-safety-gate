@@ -25,7 +25,8 @@ from typing import Any
 from .decision import Decision, DenyReason, allow, deny
 from .policy import KNOWN_TOOLS, Policy, Rule, is_interpreter_binary
 from .proposal import ToolProposal
-from .schemas import SCHEMAS, get_schema, validate as validate_shape
+from .schemas import SCHEMAS, get_schema
+from .schemas import validate as validate_shape
 from .tokens import Grant, ScopeEntry
 
 # Applied when neither the policy rule nor the session scope states a limit.
@@ -389,11 +390,13 @@ def _check_shell_semantics(
         return shape_deny
 
     schema = get_schema(Path(proposal.target).name)
-    assert schema is not None  # check_shape_only just proved it exists
+    # Internal invariant: check_shape_only just proved it exists.
+    assert schema is not None  # noqa: S101
     shape = validate_shape(
         schema, list(proposal.args.get("argv", [])[1:]),
         proposal.args.get("cwd"))
-    assert shape.ok  # same — validated above; this re-reads the paths
+    # Invariant: validated above; this re-reads the paths.
+    assert shape.ok  # noqa: S101
 
     session_read = [s.target for s in grant.scopes if s.tool == "fs.read"]
     session_write = [s.target for s in grant.scopes if s.tool == "fs.write"]
@@ -448,5 +451,6 @@ def _resolve_operand(operand: str, base: Path | None) -> str:
     """
     if operand.startswith("/"):
         return str(Path(operand).resolve(strict=False))
-    assert base is not None, "relative operand without a pinned cwd"
+    # Invariant: callers pin cwd before relative operands.
+    assert base is not None, "relative operand without a pinned cwd"  # noqa: S101
     return str((base / operand).resolve(strict=False))

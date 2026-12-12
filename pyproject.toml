@@ -25,3 +25,36 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"  # CI runs 3.11: never suggest newer syntax
+line-length = 79  # the codebase is hand-wrapped at 79; E501 not selected
+
+[tool.ruff.lint]
+# F/E: real bugs. UP/I: auto-fixable modernization. B/N: bug patterns.
+# S: security-audit rules (this is a security boundary; subprocess hits
+# carry documented noqa). BLE/RUF100: no blind excepts, no stale
+# suppressions. Deliberately NOT: formatter gate (63 files hand-wrapped;
+# a reformat would trash security review), E501, ISC, SIM, TRY/EM
+# (f-string errors are the codebase's documented diagnostic style).
+select = ["E4", "E7", "E9", "F", "UP", "I", "B", "N", "BLE", "RUF100", "S"]
+
+[tool.mypy]
+python_version = "3.11"  # same floor as ruff target-version
+# yaml ships no stubs and the use here (safe_load) needs none; torch /
+# transformers are optional classifier deps, deliberately absent from
+# the offline suite (their imports are runtime-guarded). Both ignores
+# are about missing third-party types, never about our own code.
+[[tool.mypy.overrides]]
+module = ["yaml.*", "torch.*", "transformers.*"]
+ignore_missing_imports = true
+
+[tool.ruff.lint.per-file-ignores]
+# asserts are the point of tests; redaction/canary tests need
+# secret-shaped fixtures by design (S105); /tmp strings are policy
+# scopes, not temp files (S108); chmod setups are the fault under
+# test (S103); spawned argv are fixed test fixtures (S603); urlopen
+# hits drive the loopback fixture server (S310).
+"tests/*" = ["S101", "S105", "S108", "S103", "S603", "S310"]
+# `token` is argv-tokenizer vocabulary here, never a credential (S105).
+"src/safety_gate/schemas.py" = ["S105"]

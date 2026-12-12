@@ -14,7 +14,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from hypothesis import assume, given, settings, strategies as st
+from conftest import ALLOWED_BIN, make_stub_gate
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
 
 from safety_gate.audit import AuditLog, CheckpointError, CheckpointStore
 from safety_gate.decision import DenyReason
@@ -22,8 +24,6 @@ from safety_gate.escalation import EscalationStore
 from safety_gate.normalize import NormalizationError, normalize
 from safety_gate.policy import Policy, PolicyError, load_policy
 from safety_gate.proposal import ToolProposal
-
-from conftest import ALLOWED_BIN, make_stub_gate
 
 JSON_SCALAR = st.one_of(st.none(), st.booleans(), st.integers(),
                         st.text(max_size=120), st.binary(max_size=60))
@@ -335,7 +335,7 @@ def test_torn_multibyte_char_poisons_only_its_line(tmp_path):
     log.append("note", {"text": "before"})
     log.append("note", {"text": "after"})
     lines = (tmp_path / "audit.log").read_bytes().splitlines(keepends=True)
-    lines.insert(1, '{"torn": "caf'.encode("utf-8") + b"\xff\xfe" + b"\n")
+    lines.insert(1, b'{"torn": "caf' + b"\xff\xfe" + b"\n")
     (tmp_path / "audit.log").write_bytes(b"".join(lines))
     summary = summarize(AuditLog(tmp_path / "audit.log"))
     assert summary.records == 2

@@ -53,9 +53,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 from .isolation import (
     TrustedPaths,
@@ -99,7 +99,9 @@ def _child_python() -> str:
     return str(resolve_path(exe.parent) / exe.name)
 
 
-class SandboxUnavailable(Exception):
+# Established name, raised and caught across modules and pinned in tests;
+# renaming it would churn the audit trail for no safety gain (N818).
+class SandboxUnavailable(Exception):  # noqa: N818
     """No working sandbox on this platform. Callers must deny, never degrade."""
 
 
@@ -283,7 +285,7 @@ class Backend:
             )
             self.check_confinement(spec, fx)
 
-    def check_confinement(self, spec: SandboxSpec, fx: "_ProbeFixtures") -> None:
+    def check_confinement(self, spec: SandboxSpec, fx: _ProbeFixtures) -> None:
         """Run the probe under `spec` and judge the report. The shared core
         behind `verify()` (synthetic spec: does the mechanism work) and
         `Sandbox.verify_deployed()` (derived spec: does the deployed
@@ -338,13 +340,14 @@ class Backend:
             )
 
     def _run_probe(
-        self, source: str, spec: SandboxSpec, fx: "_ProbeFixtures"
+        self, source: str, spec: SandboxSpec, fx: _ProbeFixtures
     ) -> dict:
         argv = [_child_python(), *CHILD_PYTHON_FLAGS,
                "-c", source, str(fx.workspace), str(fx.forbidden),
                str(fx.sibling), str(fx.port), fx.hostpid]
         try:
-            completed = subprocess.run(
+            # argv list from command(); the shell is never involved (S603).
+            completed = subprocess.run(  # noqa: S603
                 self.command(argv, spec),
                 capture_output=True,
                 timeout=SELF_TEST_TIMEOUT,
@@ -472,7 +475,7 @@ class _ProbeFixtures:
         self._tmp: tempfile.TemporaryDirectory | None = None
         self._listener: socket.socket | None = None
 
-    def __enter__(self) -> "_ProbeFixtures":
+    def __enter__(self) -> _ProbeFixtures:
         # Resolved once, up front: TemporaryDirectory returns /var/... on
         # macOS, and the narrowed SBPL profile matches resolved paths —
         # the child must open /private/var/..., never traverse the /var
@@ -547,7 +550,8 @@ class _ProbeFixtures:
                 size = ctypes.c_size_t(0)
                 ok = (libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
                       == 0 and size.value > 0)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
+                # oddity fails the control, raised as SandboxUnavailable below
                 ok, detail = False, repr(exc)
             else:
                 detail = "sysctl kern.proc returned nothing"
@@ -1003,7 +1007,7 @@ class Sandbox:
 
     @classmethod
     def for_policy(cls, policy, verify: bool = True, *,
-                   trusted: TrustedPaths) -> "Sandbox":
+                   trusted: TrustedPaths) -> Sandbox:
         """Build from the policy already in force.
 
         Writable roots are the fs.write rules' roots; readable roots are the
@@ -1076,7 +1080,7 @@ class Sandbox:
                 proposal, clamp_to=[TargetMatcher(under=(fx.workspace,))])
             self.backend.check_confinement(derived.spec, fx)
 
-    def for_action(self, proposal, *, clamp_to) -> "Sandbox":
+    def for_action(self, proposal, *, clamp_to) -> Sandbox:
         """A minimal sandbox for one action: this action's roots, not the
         policy's (G03). The standing spec is the backend holder and the
         start-time-checked ceiling; nothing executes under it directly.
@@ -1165,10 +1169,10 @@ class SandboxedExecutor:
     keys, or its audit log either.
     """
 
-    def __init__(self, sandbox: "Sandbox"):
+    def __init__(self, sandbox: Sandbox):
         self.sandbox = sandbox
 
-    def run(self, proposal, obligations: dict[str, int], sandbox: "Sandbox | None" = None):
+    def run(self, proposal, obligations: dict[str, int], sandbox: Sandbox | None = None):
         from .tools import ToolResult
 
         active = sandbox if sandbox is not None else self.sandbox
@@ -1193,7 +1197,8 @@ class SandboxedExecutor:
         timeout = int(obligations.get("timeout_seconds", 0)) + EXEC_OVERHEAD_SECONDS
 
         try:
-            proc = subprocess.Popen(
+            # argv list from command(); the shell is never involved (S603).
+            proc = subprocess.Popen(  # noqa: S603
                 active.command(argv),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -1254,7 +1259,7 @@ class SandboxedExecutor:
         )
 
 
-def _kill_group(proc: "subprocess.Popen") -> None:
+def _kill_group(proc: subprocess.Popen) -> None:
     """Take the whole child tree on timeout. Same shape as tools/shell.py:
     the child runs in its own session (see `run`), so SIGKILL to the group
     reaps grandchildren the direct kill would orphan."""

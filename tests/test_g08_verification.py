@@ -23,10 +23,10 @@ from safety_gate.sandbox import (
     Backend,
     BubblewrapBackend,
     Sandbox,
+    SandboxedExecutor,
     SandboxExecBackend,
     SandboxSpec,
     SandboxUnavailable,
-    SandboxedExecutor,
     default_runtime_paths,
     package_path_entry,
 )

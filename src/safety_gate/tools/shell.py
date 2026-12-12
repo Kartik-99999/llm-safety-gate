@@ -114,7 +114,8 @@ def exec_(proposal: ToolProposal, obligations: dict[str, int]) -> ToolResult:
                           summary={"target": proposal.target})
 
     try:
-        proc = subprocess.Popen(
+        # argv list + explicit shell=False: the authorized binary (S603).
+        proc = subprocess.Popen(  # noqa: S603
             # argv[0] stays the real path even on Linux, where the image
             # comes from the fd: a process that reads argv[0] to decide what
             # to be (busybox-style multi-call binaries) must see the name it
@@ -216,7 +217,8 @@ def _communicate_bounded(
     out_len = err_len = 0
     capped = False
     deadline = time.monotonic() + timeout
-    assert proc.stdout is not None and proc.stderr is not None
+    # Invariant: Popen was just given both PIPEs explicitly.
+    assert proc.stdout is not None and proc.stderr is not None  # noqa: S101
     for fh in (proc.stdout, proc.stderr):
         os.set_blocking(fh.fileno(), False)
 

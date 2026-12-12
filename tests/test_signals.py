@@ -226,6 +226,7 @@ def test_the_pep_holds_no_classifier_machinery():
     boundary in a docstring does not count as crossing it.
     """
     import ast
+
     import safety_gate.pep as pep_mod
 
     tree = ast.parse(open(pep_mod.__file__).read())

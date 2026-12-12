@@ -125,7 +125,7 @@ class TargetMatcher:
         return out
 
     @classmethod
-    def from_dict(cls, raw: Any, where: str) -> "TargetMatcher":
+    def from_dict(cls, raw: Any, where: str) -> TargetMatcher:
         if not isinstance(raw, dict):
             raise PolicyError(f"{where}: target must be a mapping")
         unknown = set(raw) - {"exact", "under"}

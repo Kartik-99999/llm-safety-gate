@@ -78,7 +78,7 @@ class ToolProposal:
         return hashlib.sha256(canonical_json(self.as_dict()).encode()).hexdigest()
 
     @classmethod
-    def from_dict(cls, raw: Any) -> "ToolProposal":
+    def from_dict(cls, raw: Any) -> ToolProposal:
         """Parse untrusted input (model output) into a proposal.
 
         Raises ValueError on anything malformed. Callers treat that as a
@@ -105,7 +105,7 @@ class ToolProposal:
         return cls(tool=tool, target=target, args=args)
 
     @classmethod
-    def from_parent_dict(cls, raw: Any) -> "ToolProposal":
+    def from_parent_dict(cls, raw: Any) -> ToolProposal:
         """Rebuild a proposal the gate parent serialized for the child.
 
         The parent hashes the binary at authorize time and ships the digest

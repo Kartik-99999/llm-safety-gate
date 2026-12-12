@@ -76,7 +76,7 @@ class ScopeEntry:
         return out
 
     @classmethod
-    def from_dict(cls, raw: Any, where: str = "scope") -> "ScopeEntry":
+    def from_dict(cls, raw: Any, where: str = "scope") -> ScopeEntry:
         if not isinstance(raw, dict):
             raise GrantError(DenyReason.INVALID_GRANT, f"{where}: must be a mapping")
         tool = raw.get("tool")
@@ -404,7 +404,7 @@ class SpendLedger:
         if not self.path.exists():
             return False
         try:
-            fh = open(self.path, "r", encoding="utf-8", errors="replace")
+            fh = open(self.path, encoding="utf-8", errors="replace")
         except OSError:
             # Unreadable is not unspent: fail closed. (A deletion racing
             # the exists() check lands here too — also closed, the safe
@@ -477,7 +477,7 @@ class RevocationList:
         if not self.path.exists():
             return False
         try:
-            fh = open(self.path, "r", encoding="utf-8", errors="replace")
+            fh = open(self.path, encoding="utf-8", errors="replace")
         except OSError:
             return True
         with fh:

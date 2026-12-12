@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import make_stub_gate
 
 from safety_gate.audit import AuditLog
 from safety_gate.budgets import SessionBudget
@@ -24,8 +25,6 @@ from safety_gate.escalation import EscalationStore
 from safety_gate.normalize import normalize
 from safety_gate.proposal import ToolProposal
 from safety_gate.tokens import RevocationList, SpendLedger
-
-from conftest import make_stub_gate
 
 ROOT_SKIP = pytest.mark.skipif(os.geteuid() == 0,
                                reason="root ignores file permissions")
@@ -477,9 +476,13 @@ def test_viewers_degrade_hostile_checkpoint_body(tmp_path, capsys,
 def test_audit_tail_renders_every_event_shape(tmp_path, capsys):
     """Each event family has a summary branch; a log holding all of them
     renders without KeyErrors and without dropping families."""
-    from safety_gate.audit import (EVENT_CHECKPOINT, EVENT_DECISION,
-                                   EVENT_ESCALATION, EVENT_EXECUTION,
-                                   EVENT_SESSION)
+    from safety_gate.audit import (
+        EVENT_CHECKPOINT,
+        EVENT_DECISION,
+        EVENT_ESCALATION,
+        EVENT_EXECUTION,
+        EVENT_SESSION,
+    )
 
     log = AuditLog(tmp_path / "audit.log")
     log.append(EVENT_DECISION, {"decision": {"effect": "deny", "reason": "x"},

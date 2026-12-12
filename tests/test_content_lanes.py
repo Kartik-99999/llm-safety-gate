@@ -27,10 +27,8 @@ from safety_gate.interpreter.jailbreak import (
     JAILBREAK,
     NOT_CONSULTED,
     UNAVAILABLE,
-    Signal,
 )
 from safety_gate.interpreter.lanes import ALL_LANES, RISK_FLAG
-from safety_gate.watcher import Watcher
 
 LANE = "content_hazard"
 

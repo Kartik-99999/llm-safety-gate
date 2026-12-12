@@ -35,12 +35,12 @@ was reaching for (§4).
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from . import audit as audit_mod
-from . import tools as tool_registry
 from .audit import AuditLog
 from .budgets import SessionBudget
 from .decision import Decision, DenyReason, Effect, deny
@@ -57,10 +57,16 @@ from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
 from .policy import Policy, load_policy
-from .redact import redact_body
-from .sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
 from .proposal import ToolProposal
-from .tokens import Grant, GrantError, RevocationList, SpendLedger, verify_token
+from .redact import redact_body
+from .sandbox import Sandbox, SandboxedExecutor, SandboxUnavailable
+from .tokens import (
+    Grant,
+    GrantError,
+    RevocationList,
+    SpendLedger,
+    verify_token,
+)
 
 # Set of denials that represent "you asked for something outside your grant"
 # rather than "your request did not parse". Only the former is escalatable —
@@ -134,7 +140,9 @@ def _proposal_too_large(raw: Any) -> str | None:
         return f"proposal is not measurable input ({type(exc).__name__}: {exc})"
 
 
-class AuditWriteFailure(Exception):
+# Established name, raised and caught across modules and pinned in tests;
+# renaming it would churn the audit trail for no safety gain (N818).
+class AuditWriteFailure(Exception):  # noqa: N818
     """The log could not be written.
 
     Raised, rather than returned, so it cannot be ignored by falling through to
@@ -234,7 +242,7 @@ class PolicyEnforcementPoint:
         policy_path: str | Path,
         key_dir: str | Path,
         state_dir: str | Path,
-    ) -> "PolicyEnforcementPoint":
+    ) -> PolicyEnforcementPoint:
         state = Path(state_dir)
         # The state dir holds every filename an `ls` would leak (ticket ids,
         # grant ids). Created 0700 at init; repaired here on every start in
@@ -322,7 +330,7 @@ class PolicyEnforcementPoint:
         """
         try:
             return self._audit.append(event, redact_body(body))
-        except Exception as exc:  # noqa: BLE001 - OSError, but never trust that
+        except Exception as exc:  # OSError expected, but never trust that
             raise AuditWriteFailure(
                 f"audit log write failed ({type(exc).__name__}: {exc})"
             ) from exc
@@ -590,6 +598,11 @@ class PolicyEnforcementPoint:
         proposal: ToolProposal,
         signals: dict[str, Signal] | None = None,
     ) -> GateResponse:
+        # Precondition: dispatch step 6 refuses without an executor, and it
+        # is the only caller — nothing reaches execution unconfined. Bound
+        # to a local: attribute narrowing would not survive the calls below.
+        executor = self._executor
+        assert executor is not None  # noqa: S101
         # This write is the gate on execution, not a note taken alongside it.
         # If it raises, AuditWriteFailure propagates out of dispatch and the
         # tool below is never reached.
@@ -658,7 +671,7 @@ class PolicyEnforcementPoint:
                 signals=signals,
             )
         try:
-            sandbox = self._executor.sandbox.for_action(
+            sandbox = executor.sandbox.for_action(
                 proposal, clamp_to=clamp_to)
         except SandboxUnavailable as exc:
             # The action's spec failed preflight (malformed artifact): deny
@@ -677,7 +690,7 @@ class PolicyEnforcementPoint:
                 signals=signals,
             )
         try:
-            result = self._executor.run(
+            result = executor.run(
                 proposal, dict(decision.obligations), sandbox=sandbox
             )
         except Exception as exc:  # noqa: BLE001 - never lose the execution record

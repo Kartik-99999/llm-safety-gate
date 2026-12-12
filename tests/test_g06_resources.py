@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -24,12 +25,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import ALLOWED_BIN
+
 from safety_gate.budgets import SessionBudget
 from safety_gate.decision import DenyReason
 from safety_gate.normalize import normalize
 from safety_gate.pdp import EFFECTIVE_MAX_BYTES, evaluate
-from safety_gate.policy import Policy, PolicyError, Rule, TargetMatcher, load_policy
+from safety_gate.policy import (
+    Policy,
+    PolicyError,
+    Rule,
+    TargetMatcher,
+    load_policy,
+)
 from safety_gate.proposal import ToolProposal
 from safety_gate.rlimits import child_limits
 from safety_gate.tokens import SESSION, Grant, ScopeEntry
@@ -116,8 +123,12 @@ def _process_state(pid: int) -> str:
             return stat.read_text().rsplit(")", 1)[1].split()[0]
         except (FileNotFoundError, IndexError):
             return "gone"  # exited between the signal check and the read
+    # macOS-only fallback (/proc handled above): resolve, never trust PATH.
+    ps_bin = shutil.which("ps")
+    if ps_bin is None:
+        pytest.skip("neither /proc nor ps can observe process state here")
     out = subprocess.run(
-        ["ps", "-o", "state=", "-p", str(pid)],
+        [ps_bin, "-o", "state=", "-p", str(pid)],
         capture_output=True, text=True).stdout.strip()
     return out.split()[0][:1] if out else "gone"
 

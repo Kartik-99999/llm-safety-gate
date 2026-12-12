@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import json
 
+from conftest import ALLOWED_BIN, SHELL_BIN
+
 from safety_gate.agent import LocalAgent
 from safety_gate.watcher import Watcher
-
-from conftest import ALLOWED_BIN, SHELL_BIN
 
 
 class ScriptedAgent(LocalAgent):

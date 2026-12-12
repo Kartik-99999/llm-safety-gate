@@ -20,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 
 import pytest
 
@@ -38,7 +37,7 @@ from safety_gate.budgets import SessionBudget
 from safety_gate.cli import main
 from safety_gate.decision import DenyReason, deny
 from safety_gate.escalation import EscalationStore
-from safety_gate.isolation import TrustedPaths
+from safety_gate.isolation import IsolationError, TrustedPaths
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.normalize import normalize
 from safety_gate.pep import PolicyEnforcementPoint
@@ -404,7 +403,7 @@ def test_rotation_works_when_the_old_private_key_is_unloadable(cli_home, capsys)
     assert _run(cli_home, "audit", "checkpoint") == 0
     priv = cli_home["keys"] / "session_broker_ed25519.pem"
     os.chmod(priv, 0o640)
-    with pytest.raises(Exception):
+    with pytest.raises(IsolationError, match="may already be copied"):
         load_private_key(cli_home["keys"])  # the old key is now unloadable
 
     assert _run(cli_home, "keys", "rotate") == 0

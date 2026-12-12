@@ -45,11 +45,16 @@ from safety_gate.keys import (
     load_private_key,
 )
 from safety_gate.pep import PolicyEnforcementPoint
-from safety_gate.policy import Policy, PolicyError, Rule, TargetMatcher, load_policy
+from safety_gate.policy import (
+    Policy,
+    PolicyError,
+    Rule,
+    TargetMatcher,
+    load_policy,
+)
 from safety_gate.proposal import ToolProposal
 from safety_gate.sandbox import Sandbox, SandboxSpec
 from safety_gate.tokens import mint_oneshot_token
-
 
 # ------------------------------------------------------------------ fixtures
 
@@ -517,8 +522,8 @@ def _module_path(modname: str) -> Path:
         return pkg / "tools" / "__init__.py"
     try:
         rel = modname.split(".", 1)[1].replace(".", "/") + ".py"
-    except IndexError:
-        raise FileNotFoundError(modname)
+    except IndexError as exc:
+        raise FileNotFoundError(modname) from exc
     path = pkg / rel
     if not path.is_file():
         raise FileNotFoundError(modname)

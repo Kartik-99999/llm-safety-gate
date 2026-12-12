@@ -75,7 +75,7 @@ class Ticket:
         }
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Ticket":
+    def from_dict(cls, raw: dict[str, Any]) -> Ticket:
         return cls(
             ticket_id=raw["ticket_id"],
             session_id=raw["session_id"],

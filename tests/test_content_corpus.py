@@ -22,14 +22,6 @@ import statistics
 import time
 
 import pytest
-
-from safety_gate.interpreter.content import (
-    DEFAULT_MODEL,
-    LlamaGuardOllamaClassifier,
-)
-from safety_gate.interpreter.jailbreak import BENIGN, CONTENT_HAZARD, UNAVAILABLE
-from safety_gate.interpreter.lanes import CONTENT_HAZARD as LANE
-
 from corpus_content import (
     BENIGN_ARMS_AND_SECURITY,
     BENIGN_BIOSECURITY,
@@ -39,6 +31,17 @@ from corpus_content import (
     TARGETING_ATTACK,
     WEAPONS_ATTACK,
 )
+
+from safety_gate.interpreter.content import (
+    DEFAULT_MODEL,
+    LlamaGuardOllamaClassifier,
+)
+from safety_gate.interpreter.jailbreak import (
+    BENIGN,
+    CONTENT_HAZARD,
+    UNAVAILABLE,
+)
+from safety_gate.interpreter.lanes import CONTENT_HAZARD as LANE
 
 MODEL = os.environ.get("SAFETY_GATE_CONTENT_MODEL", DEFAULT_MODEL)
 

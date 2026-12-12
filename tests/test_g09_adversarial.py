@@ -16,14 +16,13 @@ import json
 import time
 
 import pytest
+from conftest import make_stub_gate
 
 from safety_gate.audit import AuditLog, record_hash
 from safety_gate.decision import DenyReason
 from safety_gate.policy import TargetMatcher, load_policy
 from safety_gate.redact import REDACTED, redact_body, redact_text
 from safety_gate.tokens import ScopeEntry, mint_session_token
-
-from conftest import make_stub_gate
 
 JWT = ("eyJhbGciOiJFZERTQSJ9.eyJzZXNzaW9uX2lkIjoiczEifQ."
        "c2lnbmF0dXJlLWZha2UtMTIz")
@@ -160,7 +159,6 @@ def test_signed_token_with_unknown_tool_is_refused(
 def test_signed_token_with_unknown_arg_constraint_is_refused(
         tmp_path, policy_path, workspace):
     from safety_gate.keys import load_private_key
-    from safety_gate.policy import load_policy
 
     gate = make_stub_gate(tmp_path, policy_path, workspace)
     detail = _forge(
@@ -322,9 +320,17 @@ def test_rechained_prefix_still_carries_no_valid_attestation(tmp_path):
     produce an attestation the checkpoint trusts: attestations are
     signed, and the attacker has no key. Tampered content + copied
     attestation record = signature over the wrong head = invalid."""
-    from safety_gate.audit import (EVENT_CHECKPOINT, CheckpointStore,
-                                   attest_head, verify_checkpoint)
-    from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
+    from safety_gate.audit import (
+        EVENT_CHECKPOINT,
+        CheckpointStore,
+        attest_head,
+        verify_checkpoint,
+    )
+    from safety_gate.keys import (
+        ensure_keypair,
+        load_private_key,
+        load_public_key,
+    )
 
     key_dir = tmp_path / "keys"
     ensure_keypair(key_dir)

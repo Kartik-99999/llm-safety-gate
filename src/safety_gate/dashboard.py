@@ -20,12 +20,10 @@ the agent — the same rule as everything else that touches the Validator.
 from __future__ import annotations
 
 import html
-import json
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .audit import AuditLog, VerifyResult, as_mapping, is_viewable_record
 from .interpreter.lanes import ALL_LANES, DESCRIPTION, RISK_FLAG
@@ -321,7 +319,8 @@ def render_html(summary: Summary, title: str = "Safety gate — audit") -> str:
     # Lane activity. One series over four categories -> no legend; the row
     # labels name it, and every value is directly labeled.
     parts.append("<section><h2>Classifier lanes</h2>")
-    lane_peak = max((summary.lane_fired.get(l, 0) for l in ALL_LANES), default=0)
+    lane_peak = max(
+        (summary.lane_fired.get(lane, 0) for lane in ALL_LANES), default=0)
     parts.append('<table class="lanes"><tbody>')
     for lane in ALL_LANES:
         fired = summary.lane_fired.get(lane, 0)

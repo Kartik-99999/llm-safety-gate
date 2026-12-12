@@ -31,8 +31,8 @@ import threading
 from pathlib import Path
 
 import pytest
-
 from conftest import ALLOWED_BIN, SHELL_BIN
+
 from safety_gate.normalize import (
     BINARY_PIN_MAX_BYTES,
     NormalizationError,

@@ -19,6 +19,7 @@ commands/flags deny. Reason mapping, pinned throughout:
 from __future__ import annotations
 
 from conftest import ALLOWED_BIN, CAT_BIN, DATE_BIN, WC_BIN
+
 from safety_gate.decision import DenyReason
 from safety_gate.isolation import oneshot_roots
 from safety_gate.normalize import normalize

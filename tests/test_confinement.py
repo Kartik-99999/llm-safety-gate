@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import ALLOWED_BIN, DENIED_BIN
 
 import safety_gate.pep as pep_mod
 from safety_gate.audit import AuditLog
@@ -34,8 +35,8 @@ from safety_gate.pep import PolicyEnforcementPoint
 from safety_gate.policy import TargetMatcher, load_policy
 from safety_gate.sandbox import (
     Sandbox,
-    SandboxSpec,
     SandboxedExecutor,
+    SandboxSpec,
     default_runtime_paths,
     package_path_entry,
 )
@@ -45,8 +46,6 @@ from safety_gate.tokens import (
     SpendLedger,
     mint_session_token,
 )
-
-from conftest import ALLOWED_BIN, DENIED_BIN
 
 
 @dataclass

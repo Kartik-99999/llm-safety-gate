@@ -36,7 +36,7 @@ is what makes it safe to run between fork and exec.
 from __future__ import annotations
 
 import sys
-from typing import Callable
+from collections.abc import Callable
 
 try:
     import resource as _resource

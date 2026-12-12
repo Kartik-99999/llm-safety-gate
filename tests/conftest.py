@@ -14,7 +14,7 @@ from safety_gate.isolation import TrustedPaths
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.pep import PolicyEnforcementPoint
 from safety_gate.policy import Policy, TargetMatcher, load_policy
-from safety_gate.sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
+from safety_gate.sandbox import Sandbox, SandboxedExecutor, SandboxUnavailable
 from safety_gate.tokens import (
     RevocationList,
     ScopeEntry,

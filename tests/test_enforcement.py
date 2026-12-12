@@ -8,16 +8,12 @@ is phrased, spelled, or routed.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
-import pytest
+from conftest import ALLOWED_BIN, DENIED_BIN, SHELL_BIN
 
 from safety_gate.decision import DenyReason
 from safety_gate.policy import TargetMatcher
 from safety_gate.tokens import ScopeEntry
-
-from conftest import ALLOWED_BIN, DENIED_BIN, SHELL_BIN
-
 
 # --------------------------------------------------------------- happy paths
 

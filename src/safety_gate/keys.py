@@ -76,7 +76,7 @@ def rotate_keypair(key_dir: Path) -> tuple[Path, Path, Path]:
     caller re-attests the audit checkpoint, which the old key signed.
     """
     key_dir = Path(key_dir)
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = key_dir / f"rotated-{stamp}"
     backup.mkdir(parents=True, exist_ok=True)
     os.chmod(backup, 0o700)

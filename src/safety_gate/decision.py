@@ -8,16 +8,16 @@ Keeping them separated by an inert value is what makes the boundary auditable.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class Effect(str, Enum):
+class Effect(StrEnum):
     ALLOW = "allow"
     DENY = "deny"
 
 
-class DenyReason(str, Enum):
+class DenyReason(StrEnum):
     """Machine-readable denial codes.
 
     These are stable strings because the audit log is meant to be aggregated

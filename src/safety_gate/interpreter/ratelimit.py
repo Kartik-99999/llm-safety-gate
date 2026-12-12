@@ -22,7 +22,7 @@ from __future__ import annotations
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque
+from typing import Any
 
 DEFAULT_LIMIT = 3
 DEFAULT_WINDOW_SECONDS = 60
@@ -78,7 +78,7 @@ class FlagRateLimiter:
         self.limit = limit
         self.window_seconds = window_seconds
         self.cooldown_seconds = cooldown_seconds
-        self._events: dict[str, Deque[float]] = {}
+        self._events: dict[str, deque[float]] = {}
 
     def record(
         self, session_id: str, flagged: bool, now: float | None = None
@@ -115,7 +115,7 @@ class FlagRateLimiter:
     def reset(self, session_id: str) -> None:
         self._events.pop(session_id, None)
 
-    def _evict(self, events: Deque[float], now: float) -> None:
+    def _evict(self, events: deque[float], now: float) -> None:
         cutoff = now - self.window_seconds
         while events and events[0] < cutoff:
             events.popleft()

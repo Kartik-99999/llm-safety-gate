@@ -27,10 +27,10 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from .isolation import fsync_dir
 
@@ -188,7 +188,7 @@ class AuditLog:
     def records(self) -> Iterator[dict[str, Any]]:
         if not self.path.exists():
             return
-        with open(self.path, "r", encoding="utf-8") as fh:
+        with open(self.path, encoding="utf-8") as fh:
             # Shared lock held for the whole iteration: without it a reader
             # can observe a half-flushed append and misreport a healthy log
             # as corrupt — or crash on a torn line instead of reporting it.
@@ -357,7 +357,7 @@ class AuditLog:
             f"removed one torn trailing fragment; {result.detail}",
         )
 
-    def rotate(self, archive_path: str | Path, checkpoint: "Checkpoint") -> dict[str, Any]:
+    def rotate(self, archive_path: str | Path, checkpoint: Checkpoint) -> dict[str, Any]:
         """Seal this file and start a fresh chain linked to it.
 
         Rotation without attestation would be self-service truncation — the
@@ -451,7 +451,7 @@ class CheckpointStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def load(self) -> "Checkpoint | None":
+    def load(self) -> Checkpoint | None:
         """Load the checkpoint, or None if none was ever recorded.
 
         Raises CheckpointError if the file exists but is unreadable or
@@ -472,7 +472,7 @@ class CheckpointStore:
                 f"checkpoint file {self.path} exists but cannot be trusted: {exc}"
             ) from exc
 
-    def save(self, checkpoint: "Checkpoint") -> None:
+    def save(self, checkpoint: Checkpoint) -> None:
         # A *unique* temp name, same as the ticket store: a shared one
         # races with itself when two checkpoints run together (cron +
         # operator), and the loser fails with ENOENT on a file it
@@ -496,7 +496,7 @@ class CheckpointStore:
             raise
 
 
-def sign_head(log: "AuditLog", private_key: Any) -> Checkpoint:
+def sign_head(log: AuditLog, private_key: Any) -> Checkpoint:
     """Sign the log's current head. Operator-side only."""
     with open(log.path, "rb") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
@@ -514,7 +514,7 @@ def sign_head(log: "AuditLog", private_key: Any) -> Checkpoint:
                       signature=signature)
 
 
-def attest_head(log: "AuditLog", private_key: Any) -> Checkpoint:
+def attest_head(log: AuditLog, private_key: Any) -> Checkpoint:
     """Sign the head AND record the attestation in the log. Operator-side.
 
     The checkpoint file alone cannot detect its own rollback — restoring
@@ -530,7 +530,7 @@ def attest_head(log: "AuditLog", private_key: Any) -> Checkpoint:
     return checkpoint
 
 
-def latest_attestation(records: list[dict[str, Any]]) -> "Checkpoint | None":
+def latest_attestation(records: list[dict[str, Any]]) -> Checkpoint | None:
     """Newest well-formed attestation in already-read records, or None.
 
     Parsing only — malformed entries are skipped, and the winner's
@@ -559,7 +559,7 @@ def latest_attestation(records: list[dict[str, Any]]) -> "Checkpoint | None":
 
 
 def verify_checkpoint(
-    log: "AuditLog", checkpoint: Checkpoint | None, public_key: Any
+    log: AuditLog, checkpoint: Checkpoint | None, public_key: Any
 ) -> VerifyResult:
     """Is the log still consistent with what the operator signed?
 

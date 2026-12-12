@@ -15,10 +15,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
 
+from . import audit as audit_mod
 from .audit import (
     AuditLog,
+    Checkpoint,
     CheckpointError,
     CheckpointStore,
     as_mapping,
@@ -27,7 +28,13 @@ from .audit import (
     sign_head,
     verify_checkpoint,
 )
-from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
+from .escalation import (
+    APPROVED,
+    PENDING,
+    REJECTED,
+    EscalationStore,
+    Ticket,
+)
 from .isolation import (
     IsolationError,
     TrustedPaths,
@@ -51,7 +58,6 @@ from .tokens import (
     mint_oneshot_token,
     mint_session_token,
 )
-from . import audit as audit_mod
 
 DEFAULT_HOME = Path(os.environ.get("GATE_HOME", ".gate"))
 
@@ -180,7 +186,7 @@ def _parse_scope(spec: str) -> ScopeEntry:
     except ValueError:
         raise SystemExit(
             f"bad --scope {spec!r}; expected TOOL:under=/path or TOOL:exact=/bin/ls"
-        )
+        ) from None
     if kind not in ("under", "exact"):
         raise SystemExit(f"bad --scope {spec!r}; kind must be 'under' or 'exact'")
     items = [v for v in values.split(",") if v]
@@ -277,7 +283,7 @@ def _token_from(args: argparse.Namespace) -> str:
             with open(token_file, "rb") as fh:
                 data = fh.read(TOKEN_FILE_MAX_BYTES + 1)
         except OSError as exc:
-            raise SystemExit(f"cannot read --token-file: {exc}")
+            raise SystemExit(f"cannot read --token-file: {exc}") from None
         if len(data) > TOKEN_FILE_MAX_BYTES:
             raise SystemExit(
                 f"--token-file exceeds the {TOKEN_FILE_MAX_BYTES}-byte limit: "
@@ -323,7 +329,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
-    from .agent import DEFAULT_HOST, DEFAULT_MODEL, LocalAgent, OllamaError
+    from .agent import LocalAgent, OllamaError
 
     token = _token_from(args)
     if not token:
@@ -358,6 +364,9 @@ def cmd_escalations(args: argparse.Namespace) -> int:
     key_dir, state_dir, policy_path = _paths(args)
     store = EscalationStore(state_dir / "escalations")
     log = AuditLog(state_dir / "audit.log")
+    # Every branch below returns; the name is re-bound per branch with
+    # mixed Optional/plain loads, so the declared type lives here.
+    ticket: Ticket | None
 
     if args.esc_command == "list":
         tickets = store.list(status=None if args.all else PENDING)
@@ -484,6 +493,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     key_dir, _, _ = _paths(args)
     store = CheckpointStore(state_dir / "audit.checkpoint")
+    # Re-bound per subcommand with mixed Optional/plain values.
+    checkpoint: Checkpoint | None
 
     if args.audit_command == "checkpoint":
         # Signed by the operator, never by the PEP: the component that writes
@@ -540,7 +551,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             return 1
         checkpoint = sign_head(log, load_private_key(key_dir))
         store.save(checkpoint)
-        stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
         archive = state_dir / f"audit-{stamp}.log"
         try:
             record = log.rotate(archive, checkpoint)

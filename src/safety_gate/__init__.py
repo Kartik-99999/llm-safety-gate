@@ -54,7 +54,13 @@ if TYPE_CHECKING:  # keeps type checkers and IDEs seeing the real symbols
     from .pep import GateResponse, PolicyEnforcementPoint
     from .policy import Policy, PolicyError, load_policy
     from .proposal import ToolProposal
-    from .tokens import Grant, GrantError, ScopeEntry, SpendLedger, verify_token
+    from .tokens import (
+        Grant,
+        GrantError,
+        ScopeEntry,
+        SpendLedger,
+        verify_token,
+    )
 
 
 def __getattr__(name: str) -> Any:

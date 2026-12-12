@@ -11,9 +11,15 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
-from safety_gate.audit import AuditLog, CheckpointStore, attest_head, verify_checkpoint
+from safety_gate.audit import (
+    AuditLog,
+    CheckpointStore,
+    attest_head,
+    verify_checkpoint,
+)
 from safety_gate.budgets import SessionBudget
 from safety_gate.decision import DenyReason
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
@@ -176,7 +182,7 @@ def test_appended_log_verifies_with_sequential_chained_records(bodies):
         assert result.ok, result.detail
         records = list(log.records())
         assert [r["seq"] for r in records] == list(range(1, len(bodies) + 1))
-        for prev, record in zip(records, records[1:]):
+        for prev, record in zip(records, records[1:], strict=False):
             assert record["prev"] == prev["hash"]
 
 

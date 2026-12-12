@@ -10,12 +10,11 @@ from __future__ import annotations
 import time
 
 import pytest
+from conftest import ALLOWED_BIN, SHELL_BIN
 
 from safety_gate.decision import DenyReason
 from safety_gate.escalation import APPROVED, PENDING
 from safety_gate.tokens import GrantError, mint_oneshot_token
-
-from conftest import ALLOWED_BIN, SHELL_BIN
 
 
 def _deny_and_get_ticket(harness, target=None):

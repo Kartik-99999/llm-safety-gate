@@ -45,7 +45,7 @@ class _Handler(BaseHTTPRequestHandler):
     classifier: Any = None
     server_version = "safety-gate-interpreter/0.1"
 
-    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+    def do_GET(self) -> None:  # BaseHTTPRequestHandler API names
         if self.path != "/health":
             self._json(404, {"error": "not found"})
             return
@@ -61,7 +61,7 @@ class _Handler(BaseHTTPRequestHandler):
             },
         )
 
-    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+    def do_POST(self) -> None:  # BaseHTTPRequestHandler API names
         if self.path != "/classify":
             self._json(404, {"error": "not found"})
             return
@@ -92,7 +92,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             signal = self.classifier.classify(text)
-        except Exception as exc:  # noqa: BLE001 - never take the service down
+        except Exception as exc:  # never take the service down: log + 500
             log.exception("classification failed")
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
             return
