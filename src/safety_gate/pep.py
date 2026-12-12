@@ -657,7 +657,25 @@ class PolicyEnforcementPoint:
                 raw=proposal.as_dict(),
                 signals=signals,
             )
-        sandbox = self._executor.sandbox.for_action(proposal, clamp_to=clamp_to)
+        try:
+            sandbox = self._executor.sandbox.for_action(
+                proposal, clamp_to=clamp_to)
+        except SandboxUnavailable as exc:
+            # The action's spec failed preflight (malformed artifact): deny
+            # like any other unconfinable action rather than letting a
+            # builder bug escape as a traceback out of what should be a
+            # total function.
+            return self._refuse(
+                deny(
+                    DenyReason.SANDBOX_UNAVAILABLE,
+                    "the action's sandbox failed its confinement check, so "
+                    f"this action cannot be confined and will not run: {exc}",
+                ),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=proposal.as_dict(),
+                signals=signals,
+            )
         try:
             result = self._executor.run(
                 proposal, dict(decision.obligations), sandbox=sandbox

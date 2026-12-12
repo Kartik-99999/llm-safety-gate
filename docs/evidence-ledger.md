@@ -808,3 +808,50 @@ Audit 2026-12-12 (code-read + macOS probes; implementation not started):
   is what lets a test probe the DEPLOYED STANDING profile —
   preflight will cover it too); `verify()` message shape
   ("self-test check" — the passthrough negative test pins it).
+
+## G08 — Sandbox verification: IN PROGRESS (implementation; CI pending)
+
+- D2 shipped (errno-strict probe): every denial reports
+  `blocked:<ERRNO>`; positives (runner import, write/read inside,
+  self-signal) must succeed; ALLOWED vs wrong-errno vs missing
+  report fail with distinct causes ("SUCCEEDED" / "not the OS
+  refusing" / "probe is broken"). Sibling (default-deny) and
+  forbidden (explicit-deny) are separate fixtures; network target
+  is a parent-proven loopback listener (hermetic — no internet);
+  enumerate is platform-split (sysctl-EPERM on macOS, /proc-hidden
+  on Linux); parent-side controls (fixture read-back, listener
+  self-connect, host enumeration) fail as environment, never as
+  backend verdicts. macOS EPERM-everywhere probed (file/signal/
+  net/exec errno 1; missing file ENOENT; sysctl rc=-1/EPERM;
+  self-signal allowed). Linux ENOENT/ESRCH/ENETUNREACH are
+  mechanism-derived predictions — CI confirms. Probe pid/port moved
+  to argv; `SAFETY_GATE_PROBE_PID` removed from the child env (was
+  leaking the gate's parentage to every child).
+- D1 shipped (`Sandbox.verify_deployed` + `for_policy` wiring):
+  the probe runs under a for_action-derived, session-clamped spec —
+  derivation pipeline proven on the machine at start. Deliberate
+  limit, documented: derived denies are the real trusted paths and
+  are never aimed at; tmp-forbidden exercises default-deny here,
+  explicit-deny-vs-fixture stays in `backend.verify()`, denies'
+  presence in the artifact is preflight's job.
+- D3 shipped (`Backend.preflight`): roots absolute+normalized,
+  denies non-empty, macOS profile holds deny-default + per-denied
+  denies + no root-broad allows, bwrap keeps unshare flags + binds
+  avoid denied subtrees both directions. Called in `for_action`
+  (fail fast) and `executor.run` (every exec → ok=False refusal,
+  never a spawn); PEP catches for_action failure as a
+  sandbox_unavailable denial (no ticket), closing a traceback path
+  out of dispatch.
+
+Tests: `tests/test_g08_verification.py` (18: deployed-verify
+behavioral + for_policy wiring, passthrough SUCCEEDED wording,
+wrong-errno/missing-report discrimination via canned probe,
+independent-fixtures behavioral, standing+derived preflight
+pass, 7 preflight refusals incl. mangled-profile/command
+subclasses, no-spawn executor refusal, dispatch-deny on
+preflight failure). Preflight unit tests are pure string
+building — run on both platforms with no backend.
+
+- Local: `pytest -q` exit 0, `492 passed, 24 skipped` (was 474/24:
+  +18 G08). Skips unchanged (22 model + 2 platform). Suite wall
+  time 25s → 30s (verify_deployed spawns in CLI-driven tests).

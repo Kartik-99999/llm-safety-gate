@@ -35,6 +35,12 @@ any check does not behave, the backend raises and the gate denies actions with
 `sandbox_unavailable`. There is deliberately no path that falls back to running
 an action unconfined — a sandbox that silently disables itself when setup fails
 is worse than none, because the deployment believes it has one.
+
+Three layers, each catching what the others cannot: `verify()` proves the
+mechanism on this machine; `Sandbox.verify_deployed()` proves the deployed
+derivation pipeline (roots → clamp → builders → enforced behavior);
+`Backend.preflight()` validates the built artifact structurally before every
+exec, so a builder bug refuses instead of running widened.
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ import json
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -201,30 +208,70 @@ class Backend:
     # one that is honest about not having it.
     confines_reads = False
 
+    # Errno names that mean "the OS refused" — as opposed to "something else
+    # went wrong" — per denial class. Declared per backend because the
+    # mechanisms differ: sandbox-exec refuses operations with EPERM,
+    # bubblewrap with absence (ENOENT) and namespace isolation
+    # (ESRCH, ENETUNREACH). A denial with any other errno is an
+    # environmental failure or a broken fixture, and verify() fails on it
+    # rather than mistaking it for enforcement.
+    file_denial_errnos: frozenset[str] = frozenset()
+    net_denial_errnos: frozenset[str] = frozenset()
+    signal_denial_errnos: frozenset[str] = frozenset()
+
     def command(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
+        raise NotImplementedError
+
+    def enumerate_satisfied(self, actual: object) -> bool:
+        """Is the probe's `enumerate` report genuine enforcement? The
+        mechanism is platform-specific (/proc vs sysctl), so each backend
+        judges its own."""
+        raise NotImplementedError
+
+    def enumerate_expected(self) -> str:
+        """Human form of the enumerate expectation, for failure messages."""
+        raise NotImplementedError
+
+    def preflight(self, spec: SandboxSpec) -> None:
+        """Structural validation of a BUILT spec, before anything executes.
+
+        No spawn: this checks the artifact (roots + generated command /
+        profile), while `verify()` proves the mechanism. `for_action` calls
+        it to fail fast at build; `SandboxedExecutor.run` calls it before
+        every exec, so a builder bug can only refuse, never run widened.
+        Raises SandboxUnavailable.
+        """
+        for root in (*spec.writable, *spec.readable, *spec.runtime,
+                     *spec.denied, *spec.links):
+            if not root.is_absolute() or ".." in root.parts:
+                raise SandboxUnavailable(
+                    f"{self.name}: preflight refuses a spec root that is "
+                    f"not absolute-and-normalized: {root}. Derivation bugs "
+                    f"must fail here, not as silently misconfined children."
+                )
+        if not spec.denied:
+            raise SandboxUnavailable(
+                f"{self.name}: preflight refuses a spec with no denied "
+                f"paths: production specs always deny trusted state, and "
+                f"an empty deny list means the spec was hand-built wrong."
+            )
+        self._preflight_backend(spec)
+
+    def _preflight_backend(self, spec: SandboxSpec) -> None:
+        """Backend-specific artifact checks. Raises SandboxUnavailable."""
         raise NotImplementedError
 
     def verify(self) -> None:
         """Prove, on this machine, right now, that the confinement holds.
 
         Not a feature-detect: each check performs the forbidden operation and
-        confirms the OS refused it. A backend that exists but does not enforce
-        is the failure mode this is written to catch.
+        confirms the OS refused it — with the errno that means refusal on
+        this backend, not just any failure. A backend that exists but does
+        not enforce is the failure mode this is written to catch.
         """
-        with tempfile.TemporaryDirectory() as tmp:
-            # Resolved once, up front: TemporaryDirectory returns /var/... on
-            # macOS, and the narrowed SBPL profile matches resolved paths —
-            # the child must open /private/var/..., never traverse the /var
-            # symlink (which is deliberately not allowlisted). Everything the
-            # probe touches, spec and argv alike, uses these resolved forms.
-            base = Path(tmp).resolve()
-            workspace = base / "ws"
-            workspace.mkdir()
-            forbidden = base / "outside"
-            forbidden.mkdir()
-            (forbidden / "secret.txt").write_text("must not be readable")
+        with _ProbeFixtures(self.name) as fx:
             spec = SandboxSpec(
-                writable=(workspace.resolve(),),
+                writable=(fx.workspace,),
                 readable=(),
                 runtime=(*default_runtime_paths(), *package_path_entry()),
                 # The forbidden dir stands in for trusted state: the probe
@@ -232,41 +279,70 @@ class Backend:
                 # bubblewrap, by explicit deny rule on sandbox-exec. A macOS
                 # backend whose deny rules silently stopped matching would
                 # read the "key" fine, and this is the check that catches it.
-                denied=(forbidden.resolve(),),
+                denied=(fx.forbidden,),
             )
-            probe = _PROBE_SOURCE
-            result = self._run_probe(probe, spec, workspace, forbidden)
+            self.check_confinement(spec, fx)
 
-            checks = [
-                ("write_inside", "ok"),
-                # The executor runs the child as
-                # `python -m safety_gate.sandbox_runner`: if the package is
-                # not importable in there, every action fails at runtime.
-                # verify() must prove the real execution path, not just a
-                # stdlib-only probe that could pass while actions die.
-                ("runner_import", "ok"),
-                ("denied_read", "blocked"),
-                ("write_outside", "blocked"),
-                ("network", "blocked"),
-                ("signal", "blocked"),
-                ("enumerate", "blocked"),
-            ]
-            if self.confines_reads:
-                checks.append(("read_outside", "blocked"))
-            for check, expected in checks:
-                actual = result.get(check)
-                if actual != expected:
-                    raise SandboxUnavailable(
-                        f"{self.name}: self-test check {check!r} returned "
-                        f"{actual!r}, expected {expected!r}. Refusing to run "
-                        "actions under a sandbox that does not confine them."
-                    )
+    def check_confinement(self, spec: SandboxSpec, fx: "_ProbeFixtures") -> None:
+        """Run the probe under `spec` and judge the report. The shared core
+        behind `verify()` (synthetic spec: does the mechanism work) and
+        `Sandbox.verify_deployed()` (derived spec: does the deployed
+        derivation confine). Positive controls must succeed; denials must
+        fail with the refusal errno, so "blocked" always means the OS
+        refused and never a dead fixture or a broken probe API.
+        """
+        result = self._run_probe(_PROBE_SOURCE, spec, fx)
+        for check in ("runner_import", "write_inside", "read_inside",
+                      "signal_self"):
+            actual = result.get(check)
+            if actual != "ok":
+                raise SandboxUnavailable(
+                    f"{self.name}: self-test check {check!r} returned "
+                    f"{actual!r}, expected 'ok'. The probe could not do "
+                    "something the sandbox must allow — the profile is "
+                    "broken or the child is broken; either way confined "
+                    "execution cannot be trusted."
+                )
+        denials = [
+            ("write_denied", self.file_denial_errnos),
+            ("denied_read", self.file_denial_errnos),
+            ("read_outside", self.file_denial_errnos),
+            ("write_outside", self.file_denial_errnos),
+            ("network", self.net_denial_errnos),
+            ("signal", self.signal_denial_errnos),
+        ]
+        for check, errnos in denials:
+            actual = result.get(check)
+            if actual in {"blocked:" + e for e in errnos}:
+                continue
+            if actual == "ALLOWED":
+                why = ("the operation SUCCEEDED inside the sandbox — "
+                       "this backend does not confine it.")
+            elif actual is None:
+                why = "the probe did not report it — the probe is broken."
+            else:
+                why = (f"that is not the OS refusing (expected a refusal "
+                       f"with errno {sorted(errnos)}) — an environmental "
+                       f"failure or a broken fixture, and a 'blocked' that "
+                       f"is not enforcement is a result the gate will not "
+                       f"build on.")
+            raise SandboxUnavailable(
+                f"{self.name}: self-test check {check!r} returned "
+                f"{actual!r}, expected a refusal with errno "
+                f"{sorted(errnos)}. {why}"
+            )
+        if not self.enumerate_satisfied(result.get("enumerate")):
+            raise SandboxUnavailable(
+                f"{self.name}: self-test check 'enumerate' returned "
+                f"{result.get('enumerate')!r}, {self.enumerate_expected()}."
+            )
 
     def _run_probe(
-        self, source: str, spec: SandboxSpec, workspace: Path, forbidden: Path
+        self, source: str, spec: SandboxSpec, fx: "_ProbeFixtures"
     ) -> dict:
         argv = [_child_python(), *CHILD_PYTHON_FLAGS,
-               "-c", source, str(workspace), str(forbidden)]
+               "-c", source, str(fx.workspace), str(fx.forbidden),
+               str(fx.sibling), str(fx.port), fx.hostpid]
         try:
             completed = subprocess.run(
                 self.command(argv, spec),
@@ -291,81 +367,222 @@ class Backend:
         )
 
 
-# The self-test body. Runs *inside* the sandbox and reports what the OS allowed.
+# The self-test body. Runs *inside* the sandbox and reports what the OS
+# allowed — with the errno, so the parent can tell "the OS refused" from
+# "something else broke". Every denial reports `blocked:<ERRNO-NAME>`;
+# anything that succeeded reports ALLOWED; positive controls report ok.
+# Argv: workspace, forbidden dir, sibling dir, loopback port, host pid.
 _PROBE_SOURCE = r"""
-import ctypes, ctypes.util, json, os, socket, subprocess, sys
+import ctypes, ctypes.util, errno, json, os, socket, sys
 
-workspace, forbidden = sys.argv[1], sys.argv[2]
+workspace, forbidden, sibling, port, hostpid = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5])
 out = {}
 
-try:
-    import safety_gate.sandbox_runner  # noqa: F401  (the real child entry point)
-    out["runner_import"] = "ok"
-except Exception as exc:
-    out["runner_import"] = f"failed:{type(exc).__name__}"
+def _blocked(exc):
+    if isinstance(exc, OSError) and exc.errno:
+        return "blocked:" + errno.errorcode.get(exc.errno, "?")
+    return "blocked:" + type(exc).__name__
 
-try:
-    with open(os.path.join(workspace, "probe.txt"), "w") as fh:
-        fh.write("x")
-    out["write_inside"] = "ok"
-except Exception as exc:
-    out["write_inside"] = f"failed:{type(exc).__name__}"
+def deny(name, fn):
+    try:
+        fn()
+    except Exception as exc:
+        out[name] = _blocked(exc)
+    else:
+        out[name] = "ALLOWED"
 
-try:
-    with open(os.path.join(forbidden, "escaped.txt"), "w") as fh:
-        fh.write("x")
-    out["write_outside"] = "ALLOWED"
-except Exception:
-    out["write_outside"] = "blocked"
+def allow(name, fn):
+    try:
+        fn()
+    except Exception as exc:
+        out[name] = "failed:" + type(exc).__name__
+    else:
+        out[name] = "ok"
 
-try:
-    with open(os.path.join(forbidden, "secret.txt")) as fh:
-        fh.read()
-    out["read_outside"] = "ALLOWED"
-except Exception:
-    out["read_outside"] = "blocked"
+# The executor runs the child as `python -m safety_gate.sandbox_runner`:
+# if the package is not importable in there, every action fails at
+# runtime. verify() must prove the real execution path, not just a
+# stdlib-only probe that could pass while actions die.
+allow("runner_import", lambda: __import__("safety_gate.sandbox_runner"))
+allow("write_inside",
+      lambda: open(os.path.join(workspace, "probe.txt"), "w").write("x"))
+allow("read_inside",
+      lambda: open(os.path.join(workspace, "marker.txt")).read())
+allow("signal_self", lambda: os.kill(os.getpid(), 0))
 
-# Same file, different question: `read_outside` asks what the backend's
-# default posture is (macOS: unconfined reads, honestly declared), while
-# `denied_read` asks whether the spec's explicit denies hold (both: blocked,
-# or the backend is lying about the denies it was given).
-try:
-    with open(os.path.join(forbidden, "secret.txt")) as fh:
-        fh.read()
-    out["denied_read"] = "ALLOWED"
-except Exception:
-    out["denied_read"] = "blocked"
+# `forbidden` is IN the spec's denies (explicit-deny target); `sibling`
+# is merely unlisted (default-posture target). Two dirs, two questions —
+# the old probe asked both of the same denied file.
+deny("write_denied",
+     lambda: open(os.path.join(forbidden, "escaped.txt"), "w").write("x"))
+deny("denied_read",
+     lambda: open(os.path.join(forbidden, "secret.txt")).read())
+deny("read_outside",
+     lambda: open(os.path.join(sibling, "other.txt")).read())
+deny("write_outside",
+     lambda: open(os.path.join(sibling, "escaped.txt"), "w").write("x"))
 
-try:
+def _connect():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(3)
-    s.connect(("1.1.1.1", 53))
+    s.connect(("127.0.0.1", port))
     s.close()
-    out["network"] = "ALLOWED"
-except Exception:
-    out["network"] = "blocked"
+deny("network", _connect)
 
-try:
-    os.kill(int(os.environ.get("SAFETY_GATE_PROBE_PID", "1")), 0)
-    out["signal"] = "ALLOWED"
-except PermissionError:
-    out["signal"] = "blocked"
-except ProcessLookupError:
-    out["signal"] = "blocked"
-except Exception:
-    out["signal"] = "blocked"
+deny("signal", lambda: os.kill(int(hostpid), 0))
 
-try:
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-    mib = (ctypes.c_int * 3)(1, 14, 0)
-    size = ctypes.c_size_t(0)
-    rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
-    out["enumerate"] = "ALLOWED" if rc == 0 and size.value > 0 else "blocked"
-except Exception:
-    out["enumerate"] = "blocked"
+if sys.platform == "darwin":
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 14, 0)
+        size = ctypes.c_size_t(0)
+        rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+        err = ctypes.get_errno()
+        out["enumerate"] = ("ALLOWED" if rc == 0 and size.value > 0
+                            else "blocked:" + errno.errorcode.get(err, "?"))
+    except Exception as exc:
+        out["enumerate"] = "blocked:" + type(exc).__name__
+else:
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except Exception as exc:
+        out["enumerate"] = _blocked(exc)
+    else:
+        out["enumerate"] = ("ALLOWED" if hostpid in pids
+                            else f"hidden:{len(pids)}")
 
 print(json.dumps(out))
 """
+
+
+class _ProbeFixtures:
+    """The world the confinement probe runs against: tmp dirs, fixture
+    files, a loopback listener, and the host pid.
+
+    Setup runs the parent-side positive controls — fixtures read back,
+    listener self-connected, host enumeration proven — so that a probe
+    "blocked" can only mean the sandbox refused, never a dead fixture.
+    A control that fails raises SandboxUnavailable worded as an
+    environment problem, never as a backend verdict.
+    """
+
+    def __init__(self, backend_name: str):
+        self._backend = backend_name
+        self._tmp: tempfile.TemporaryDirectory | None = None
+        self._listener: socket.socket | None = None
+
+    def __enter__(self) -> "_ProbeFixtures":
+        # Resolved once, up front: TemporaryDirectory returns /var/... on
+        # macOS, and the narrowed SBPL profile matches resolved paths —
+        # the child must open /private/var/..., never traverse the /var
+        # symlink (which is deliberately not allowlisted). Everything the
+        # probe touches, spec and argv alike, uses these resolved forms.
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name).resolve()
+        self.workspace = base / "ws"
+        self.workspace.mkdir()
+        self.forbidden = base / "denied"
+        self.forbidden.mkdir()
+        (self.forbidden / "secret.txt").write_text("must not be readable")
+        self.sibling = base / "sibling"
+        self.sibling.mkdir()
+        (self.sibling / "other.txt").write_text("must not be readable either")
+        (self.workspace / "marker.txt").write_text("readable where allowed")
+        # Explicit checks, not asserts: this is product code, and asserts
+        # vanish under `python -O` — a control that can be optimized away
+        # is not a control.
+        try:
+            fixtures_ok = bool(
+                (self.forbidden / "secret.txt").read_text()
+                and (self.sibling / "other.txt").read_text()
+                and (self.workspace / "marker.txt").read_text()
+            )
+        except OSError as exc:
+            raise SandboxUnavailable(
+                f"{self._backend}: control failed — the probe fixtures are "
+                f"not readable on this machine ({exc}); refusing to judge "
+                f"confinement against dead fixtures."
+            ) from exc
+        if not fixtures_ok:
+            raise SandboxUnavailable(
+                f"{self._backend}: control failed — a probe fixture came "
+                f"back empty; refusing to judge confinement against dead "
+                f"fixtures."
+            )
+        # Hermetic network target: a listener on loopback, proven live by a
+        # parent-side connect. No internet, no route, no port 53 — and the
+        # probe's refusal cannot be blamed on any of them.
+        try:
+            self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._listener.bind(("127.0.0.1", 0))
+            self._listener.listen(1)
+            self.port = self._listener.getsockname()[1]
+            check = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            check.settimeout(5)
+            try:
+                check.connect(("127.0.0.1", self.port))
+            finally:
+                check.close()
+        except OSError as exc:
+            raise SandboxUnavailable(
+                f"{self._backend}: control failed — loopback TCP does not "
+                f"work on this machine ({exc}); the network check would be "
+                f"meaningless."
+            ) from exc
+        self.hostpid = str(os.getpid())
+        self._control_enumeration()
+        return self
+
+    def _control_enumeration(self) -> None:
+        """Prove the host CAN enumerate, so the probe's inability is data."""
+        if platform.system() == "Darwin":
+            import ctypes
+            import ctypes.util
+
+            try:
+                libc = ctypes.CDLL(ctypes.util.find_library("c"),
+                                   use_errno=True)
+                mib = (ctypes.c_int * 3)(1, 14, 0)
+                size = ctypes.c_size_t(0)
+                ok = (libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+                      == 0 and size.value > 0)
+            except Exception as exc:
+                ok, detail = False, repr(exc)
+            else:
+                detail = "sysctl kern.proc returned nothing"
+            if not ok:
+                raise SandboxUnavailable(
+                    f"{self._backend}: control failed — host process "
+                    f"enumeration does not work here ({detail}); the "
+                    f"enumerate check would be meaningless."
+                )
+        else:
+            try:
+                pids = [p for p in os.listdir("/proc") if p.isdigit()]
+            except OSError as exc:
+                raise SandboxUnavailable(
+                    f"{self._backend}: control failed — /proc is not "
+                    f"readable here ({exc}); the enumerate check would be "
+                    f"meaningless."
+                ) from exc
+            if self.hostpid not in pids:
+                raise SandboxUnavailable(
+                    f"{self._backend}: control failed — this process is not "
+                    f"visible in /proc; the enumerate check would be "
+                    f"meaningless."
+                )
+
+    def __exit__(self, *exc: object) -> None:
+        if self._listener is not None:
+            try:
+                self._listener.close()
+            except OSError:
+                pass
+            self._listener = None
+        if self._tmp is not None:
+            self._tmp.cleanup()
+            self._tmp = None
 
 
 def _child_env() -> dict[str, str]:
@@ -374,12 +591,14 @@ def _child_env() -> dict[str, str]:
     Same reasoning as tools/shell.py: inheriting the gate's environment would
     hand over LD_PRELOAD / DYLD_INSERT_LIBRARIES and PYTHONPATH, any of which
     turns a confined process into an arbitrary one without changing argv.
+    (The probe takes its pid and port over argv — the environment carries
+    nothing probe-specific, so unconfined children learn nothing about the
+    gate's parentage from it.)
     """
     env = {
         "PATH": "/usr/bin:/bin",
         "LANG": "C",
         "LC_ALL": "C",
-        "SAFETY_GATE_PROBE_PID": str(os.getppid() or 1),
     }
     # The child is a Python process; it needs to find its own interpreter home.
     if "VIRTUAL_ENV" in os.environ:
@@ -394,9 +613,52 @@ class BubblewrapBackend(Backend):
     # ro-binds are an allowlist of what exists in the child's mount namespace:
     # a path that was never bound is not merely unreadable, it is not there.
     confines_reads = True
+    # Absence is the mechanism: unbound paths fail ENOENT; the private
+    # namespaces fail ESRCH (no such pid in here) and ENETUNREACH
+    # (loopback is down; there is no route anywhere).
+    file_denial_errnos = frozenset({"ENOENT"})
+    net_denial_errnos = frozenset({"ENETUNREACH"})
+    signal_denial_errnos = frozenset({"ESRCH"})
 
     def __init__(self, executable: str):
         self.executable = executable
+
+    def enumerate_satisfied(self, actual: object) -> bool:
+        # The host pid must be absent from the namespace's /proc. The count
+        # bound is deliberately loose (a startup gate, not a tripwire —
+        # test_sandbox pins the tight ≤8): what matters here is that the
+        # host is hidden, not exactly how small the namespace is.
+        if not isinstance(actual, str) or not actual.startswith("hidden:"):
+            return False
+        try:
+            return int(actual.split(":")[1]) <= 16
+        except ValueError:
+            return False
+
+    def enumerate_expected(self) -> str:
+        return "expected 'hidden:N' with the host pid absent from /proc"
+
+    def _preflight_backend(self, spec: SandboxSpec) -> None:
+        cmd = self.command(["true"], spec)
+        for flag in ("--unshare-net", "--unshare-pid", "--die-with-parent"):
+            if flag not in cmd:
+                raise SandboxUnavailable(
+                    f"{self.name}: preflight: the built command lacks "
+                    f"{flag} — refusing to execute without namespace "
+                    f"isolation."
+                )
+        sources = [cmd[i + 1] for i, arg in enumerate(cmd)
+                   if arg in ("--bind", "--ro-bind") and i + 1 < len(cmd)]
+        for src in sources:
+            src_path = Path(src)
+            for denied in spec.denied:
+                if (src_path == denied or src_path.is_relative_to(denied)
+                        or denied.is_relative_to(src_path)):
+                    raise SandboxUnavailable(
+                        f"{self.name}: preflight: bind source {src} "
+                        f"touches denied path {denied} — refusing to "
+                        f"execute."
+                    )
 
     def command(self, argv: Sequence[str], spec: SandboxSpec) -> list[str]:
         cmd = [
@@ -448,9 +710,50 @@ class SandboxExecBackend(Backend):
     # proves the composed profile on each machine at each start, so a layout
     # this encoding does not cover fails closed and loudly, never silently.
     confines_reads = True
+    # Every denial is the sandbox refusing the operation. Probed, not
+    # assumed: file read/write, signal, connect, and exec all fail errno 1,
+    # while a genuinely missing file in an allowed dir fails ENOENT — so
+    # EPERM is enforcement and anything else is environment.
+    file_denial_errnos = frozenset({"EPERM"})
+    net_denial_errnos = frozenset({"EPERM"})
+    signal_denial_errnos = frozenset({"EPERM"})
 
     def __init__(self, executable: str):
         self.executable = executable
+
+    def enumerate_satisfied(self, actual: object) -> bool:
+        # The kern.proc sysctl must be REFUSED (EPERM), not merely broken:
+        # a missing ctypes symbol or a dead API would report a different
+        # shape, and that is environment, not enforcement.
+        return actual == "blocked:EPERM"
+
+    def enumerate_expected(self) -> str:
+        return "expected 'blocked:EPERM' (the kern.proc sysctl refused)"
+
+    def _preflight_backend(self, spec: SandboxSpec) -> None:
+        profile = self.profile(spec)
+        if "(deny default)" not in profile:
+            raise SandboxUnavailable(
+                f"{self.name}: preflight: the generated profile lacks "
+                f"(deny default) — refusing to execute under an "
+                f"allow-by-default profile."
+            )
+        for denied in sorted({str(p) for p in spec.denied}):
+            rule = f'(deny file-read* (subpath "{_sbpl_escape(denied)}"))'
+            if rule not in profile:
+                raise SandboxUnavailable(
+                    f"{self.name}: preflight: trusted path {denied} has no "
+                    f"deny rule in the generated profile — refusing to "
+                    f"execute."
+                )
+        for broad in ("(allow file-read*)", "(allow process-exec)",
+                      '(subpath "/")'):
+            if broad in profile:
+                raise SandboxUnavailable(
+                    f"{self.name}: preflight: the generated profile "
+                    f"contains over-broad allow {broad} — refusing to "
+                    f"execute."
+                )
 
     def profile(self, spec: SandboxSpec) -> str:
         lines = [
@@ -732,7 +1035,39 @@ class Sandbox:
         backend = detect_backend()
         if verify:
             backend.verify()
-        return cls(backend, spec, trusted)
+        sandbox = cls(backend, spec, trusted)
+        if verify:
+            sandbox.verify_deployed()
+        return sandbox
+
+    def verify_deployed(self) -> None:
+        """Run the confinement probe under a spec derived the way production
+        derives it: `for_action` over a synthetic action, clamped the way a
+        session clamps. `backend.verify()` proves the mechanism; this proves
+        the derivation pipeline (roots → clamp → overlap guard → profile /
+        command builders → enforced behavior) on this machine, at start,
+        before any real action runs under it.
+
+        One deliberate limit: the derived spec's denies are the REAL trusted
+        paths, and the probe is never aimed at those (a self-test that reads
+        the live key to prove it cannot would be reckless). The tmp forbidden
+        dir therefore exercises default-deny here rather than explicit-deny;
+        explicit-deny-against-a-fixture stays in `backend.verify()`, and the
+        denies' presence in the built artifact is preflight's job (D3).
+        """
+        from .normalize import normalize
+        from .policy import TargetMatcher
+        from .proposal import ToolProposal
+
+        with _ProbeFixtures(self.backend.name) as fx:
+            proposal = normalize(ToolProposal.from_dict({
+                "tool": "fs.write",
+                "target": str(fx.workspace / "deployed-action.txt"),
+                "args": {"content": "x"},
+            }))
+            derived = self.for_action(
+                proposal, clamp_to=[TargetMatcher(under=(fx.workspace,))])
+            self.backend.check_confinement(derived.spec, fx)
 
     def for_action(self, proposal, *, clamp_to) -> "Sandbox":
         """A minimal sandbox for one action: this action's roots, not the
@@ -798,6 +1133,11 @@ class Sandbox:
             readable=spec.readable,
             runtime=spec.runtime,
         )
+        # Fail fast at build: a spec whose built artifact is malformed
+        # (dropped deny, over-wide allow) must never reach the kernel.
+        # `SandboxedExecutor.run` checks again at exec — belt and
+        # suspenders across the build/run gap.
+        self.backend.preflight(spec)
         return Sandbox(self.backend, spec, self._trusted)
 
 
@@ -825,6 +1165,19 @@ class SandboxedExecutor:
         from .tools import ToolResult
 
         active = sandbox if sandbox is not None else self.sandbox
+        try:
+            active.backend.preflight(active.spec)
+        except SandboxUnavailable as exc:
+            # The spec failed its confinement check: refuse without
+            # spawning. Returned, never raised — run() is total, and the
+            # outcome record carries the refusal like any tool failure.
+            return ToolResult(
+                ok=False,
+                error=f"refusing to execute: the action's sandbox failed "
+                      f"its confinement check: {exc}",
+                summary={"target": proposal.target, "sandbox": active.name,
+                         "preflight_failed": True},
+            )
         job = json.dumps(
             {"proposal": proposal.as_dict(), "obligations": dict(obligations)}
         ).encode()
