@@ -33,9 +33,12 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
+
+from .isolation import fsync_dir
 
 PRUNE_AFTER_SECONDS = 7 * 24 * 3600
 
@@ -91,6 +94,8 @@ class SessionBudget:
                            "write_bytes": spent_bytes + write_bytes}, fh)
                 fh.write("\n")
                 fh.flush()
+                os.fsync(fh.fileno())
+                fsync_dir(path)
                 return None
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

@@ -353,6 +353,23 @@ def ensure_private_dir(path: str | Path) -> Path:
     return resolved
 
 
+def fsync_dir(path: str | Path) -> None:
+    """Durability for a new name: fsync the containing directory so a
+    create/rename survives an OS crash, not just a process one. Best-effort
+    (exotic filesystems may refuse directory fds) — callers always fsync
+    the file itself too, which is what covers process crashes."""
+    try:
+        fd = os.open(Path(path).parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def verify_private_key(key_file: str | Path) -> Path:
     """Refuse to load a signing key whose bytes are not owner-only.
 
@@ -372,9 +389,9 @@ def verify_private_key(key_file: str | Path) -> Path:
         raise IsolationError(
             f"refusing to load signing key {path}: mode {mode:04o} grants "
             "access to group or others, so the bytes may already be copied. "
-            "Generate a fresh keypair (re-run `gate init --force` on a new "
-            "--home, or rotate per the deployment guide) and treat any token "
-            "minted by this key as compromised."
+            "Run `gate keys rotate --home <this-home>` to retire this pair "
+            "(or re-run `gate init --force` on a new --home) and treat any "
+            "token minted by this key as compromised."
         )
     # The directory only hides names; repair it the way init creates it.
     try:

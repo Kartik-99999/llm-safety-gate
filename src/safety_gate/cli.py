@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import sys
@@ -20,6 +21,7 @@ from .audit import (
     AuditLog,
     CheckpointError,
     CheckpointStore,
+    attest_head,
     sign_head,
     verify_checkpoint,
 )
@@ -32,7 +34,13 @@ from .isolation import (
     check_workspace_layout,
     ensure_private_dir,
 )
-from .keys import ensure_keypair, load_private_key, load_public_key
+from .keys import (
+    PUBLIC_KEY_NAME,
+    ensure_keypair,
+    load_private_key,
+    load_public_key,
+    rotate_keypair,
+)
 from .policy import PolicyError, TargetMatcher, load_policy
 from .tokens import (
     GrantError,
@@ -298,6 +306,11 @@ def cmd_propose(args: argparse.Namespace) -> int:
             print(response.output)
         if response.error:
             print(response.error, file=sys.stderr)
+        if response.ok is False:
+            # Authorized and attempted, but the tool itself failed: the
+            # Unix contract is that nonzero means "did not do the thing".
+            print("EXEC FAILED", file=sys.stderr)
+            return 1
         return 0
 
     print(f"DENY    {response.decision.reason}  audit_seq={response.audit_seq}")
@@ -472,11 +485,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     if args.audit_command == "checkpoint":
         # Signed by the operator, never by the PEP: the component that writes
-        # the log must not be the one that attests to it.
-        checkpoint = sign_head(log, load_private_key(key_dir))
+        # the log must not be the one that attests to it. The attestation
+        # record lands in the log before the file is saved (append-then-save
+        # fails closed — see attest_head).
+        checkpoint = attest_head(log, load_private_key(key_dir))
         store.save(checkpoint)
         print(f"signed record {checkpoint.seq} ({checkpoint.hash[:12]}…)")
-        print("truncation back past this point is now detectable")
+        print("truncation back past this point is now detectable; "
+              "the checkpoint file itself is rollback-bound to the log")
         return 0
 
     if args.audit_command == "verify":
@@ -532,7 +548,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         # The stored checkpoint attested the archived file; attest the new
         # chain's head as well, or verify would fail until the operator
         # notices. The old signature is preserved inside the rotation record.
-        fresh = sign_head(log, load_private_key(key_dir))
+        fresh = attest_head(log, load_private_key(key_dir))
         store.save(fresh)
         print(f"sealed {record['body']['prev_seq']} records to {archive.name}")
         print(f"checkpoint: record {checkpoint.seq} signed; new chain continues it")
@@ -554,6 +570,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
             summary = f"{body.get('action')} {body.get('ticket_id')}"
         elif record["event"] == audit_mod.EVENT_SESSION:
             summary = f"{body.get('action')} {body.get('session_id')}"
+        elif record["event"] == audit_mod.EVENT_CHECKPOINT:
+            attested = body.get("checkpoint", {})
+            summary = f"attested head {attested.get('seq')}"
         print(f"{marker} {record['seq']:>4}  {record['ts']}  "
               f"{record['event']:<10} {summary}")
     return 0
@@ -571,6 +590,71 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
                         help="enable the content_hazard lane with this Ollama guard "
                              "model (e.g. llama-guard3:1b); omitted means the "
                              "lane logs as not_consulted")
+
+
+def cmd_keys(args: argparse.Namespace) -> int:
+    """Retire the signing keypair and re-seal the audit log under the new one.
+
+    Order is the whole ceremony. First the log must verify under the OLD
+    public key — a broken chain, a corrupt checkpoint file, or a missing
+    checkpoint over a non-empty log aborts the rotation, because re-sealing
+    under a fresh key would bury that evidence. (Checkpoint first with
+    `gate audit checkpoint`; the old-key signature stays verifiable against
+    the retired public key in the backup directory.) Then the pair is moved
+    aside unparsed — rotation works even when the old private key is
+    unloadable, which is exactly when it is most needed — a rotation record
+    is appended, and the head is attested under the new key. Outstanding
+    tokens die by key mismatch: nothing to revoke.
+    """
+    key_dir, state_dir, _ = _paths(args)
+    log = AuditLog(state_dir / "audit.log")
+    store = CheckpointStore(state_dir / "audit.checkpoint")
+
+    current = log.verify()
+    if not current.ok:
+        print(f"refusing to rotate keys over a broken log: {current.detail}",
+              file=sys.stderr)
+        return 1
+    try:
+        old_public = load_public_key(key_dir)
+    except (OSError, ValueError) as exc:
+        print(f"refusing to rotate keys: the old public key is unreadable "
+              f"({exc}); restore it or re-init, then rotate", file=sys.stderr)
+        return 1
+    try:
+        checkpoint = store.load()
+    except CheckpointError as exc:
+        print(f"refusing to rotate keys: {exc}; repair and checkpoint first",
+              file=sys.stderr)
+        return 1
+    signed = verify_checkpoint(log, checkpoint, old_public)
+    if not signed.ok:
+        # The no-checkpoint detail already names the recovery command; only
+        # the corrupt-checkpoint cases need the hint appended.
+        hint = "" if checkpoint is None else "; repair and checkpoint first"
+        print(f"refusing to rotate keys: {signed.detail}{hint}",
+              file=sys.stderr)
+        return 1
+
+    # Fingerprint the old public key BEFORE the move: afterwards these bytes
+    # live only in the backup directory. Both fingerprints bind the rotation
+    # record to the exact keys it retired and minted.
+    old_pub_bytes = (key_dir / PUBLIC_KEY_NAME).read_bytes()
+    backup, _, _ = rotate_keypair(key_dir)
+    new_pub_bytes = (key_dir / PUBLIC_KEY_NAME).read_bytes()
+    log.append(
+        audit_mod.EVENT_KEY_ROTATION,
+        {"action": "rotated", "backup": backup.name,
+         "old_key_sha256": hashlib.sha256(old_pub_bytes).hexdigest(),
+         "new_key_sha256": hashlib.sha256(new_pub_bytes).hexdigest(),
+         "loud": True},
+    )
+    fresh = attest_head(log, load_private_key(key_dir))
+    store.save(fresh)
+    print(f"retired the old keypair to {backup.name}")
+    print(f"checkpoint: record {fresh.seq} re-sealed under the new key; "
+          f"tokens minted by the old key no longer validate")
+    return 0
 
 
 def cmd_session_revoke(args: argparse.Namespace) -> int:
@@ -707,6 +791,20 @@ def build_parser() -> argparse.ArgumentParser:
     a_tail = audit_sub.add_parser("tail")
     a_tail.add_argument("-n", type=int, default=20)
     p_audit.set_defaults(func=cmd_audit)
+
+    p_keys = sub.add_parser("keys", help="manage the operator signing keypair")
+    keys_sub = p_keys.add_subparsers(dest="keys_command", required=True)
+    k_rot = keys_sub.add_parser(
+        "rotate",
+        help="retire the keypair and re-seal the audit log under the new one")
+    k_rot.description = (
+        "Retire the current signing keypair and mint a fresh one.\n\n"
+        "Tokens minted by the old key stop validating immediately (key\n"
+        "mismatch — there is nothing to revoke). The log must verify\n"
+        "under the old key first, so run `gate audit checkpoint` before\n"
+        "rotating; a broken chain or an unreadable checkpoint aborts the\n"
+        "rotation rather than burying the evidence.")
+    p_keys.set_defaults(func=cmd_keys)
 
     p_revoke = sub.add_parser("session-revoke",
                               help="pull a session or grant immediately")

@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .decision import Decision
+from .isolation import fsync_dir
 from .proposal import ToolProposal
 
 PENDING = "pending"
@@ -209,6 +210,7 @@ class EscalationStore:
                 os.fsync(fh.fileno())
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, path)
+            fsync_dir(path)
         except BaseException:
             # Never leave a stray temp file behind to confuse a later listing.
             try:

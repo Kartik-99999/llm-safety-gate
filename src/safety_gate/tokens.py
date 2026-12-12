@@ -36,6 +36,7 @@ from typing import Any
 import jwt
 
 from .decision import DenyReason
+from .isolation import fsync_dir
 from .policy import ARG_CONSTRAINTS, KNOWN_TOOLS, Policy, TargetMatcher
 
 ISSUER = "safety-gate/session-broker"
@@ -352,6 +353,7 @@ def _ensure_private_file(path: Path) -> None:
         return
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
+    fsync_dir(path)
 
 
 class SpendLedger:
@@ -380,6 +382,7 @@ class SpendLedger:
                         return False
                 fh.write(f"{jti}\n")
                 fh.flush()
+                os.fsync(fh.fileno())
                 return True
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
@@ -428,6 +431,7 @@ class RevocationList:
                         return
                 fh.write(f"{entry}\n")
                 fh.flush()
+                os.fsync(fh.fileno())
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 

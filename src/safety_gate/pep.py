@@ -57,6 +57,7 @@ from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
 from .policy import Policy, load_policy
+from .redact import redact_body
 from .sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
 from .proposal import ToolProposal
 from .tokens import Grant, GrantError, RevocationList, SpendLedger, verify_token
@@ -147,6 +148,10 @@ class GateResponse:
     """What the agent gets back. Never a tool handle, never a callable."""
 
     allowed: bool
+    # Authorization vs execution, kept distinct: None means the tool never
+    # ran (any denial); otherwise the tool's own verdict. allowed=True +
+    # ok=False is "authorized, attempted, failed" — not success.
+    ok: bool | None = None
     output: str = ""
     error: str = ""
     decision: Decision | None = None
@@ -162,6 +167,13 @@ class GateResponse:
         that a human can be asked — it does not explain the policy, because
         that turns the gate into an oracle for probing the allowlist."""
         if self.allowed:
+            if self.ok is False:
+                # The model must not mistake "ran" for "worked": without
+                # this it reads empty output as success and continues on a
+                # false premise. Truncated — the full error is one hop away.
+                return f"(no output — the action ran but failed: {self.error[:200]})" \
+                    if not self.output else \
+                    f"{self.output}\n[the action ran but failed: {self.error[:200]}]"
             return self.output or "(no output)"
         base = f"DENIED: {self.decision.reason if self.decision else 'unknown'}"
         if self.ticket is not None:
@@ -300,9 +312,16 @@ class PolicyEnforcementPoint:
 
     def _record(self, event: str, body: dict[str, Any]) -> dict[str, Any]:
         """Every write to the log goes through here, so 'the write failed'
-        cannot be handled inconsistently in one branch and not another."""
+        cannot be handled inconsistently in one branch and not another.
+
+        And the single redaction point: known-secret shapes (bearer JWTs,
+        PEM private blocks, key=value secrets) are scrubbed from a COPY of
+        the body before sealing. Tickets stay byte-exact — they travel a
+        different path for operator review — and `digest()` still binds
+        the true bytes, so secrecy here costs no integrity.
+        """
         try:
-            return self._audit.append(event, body)
+            return self._audit.append(event, redact_body(body))
         except Exception as exc:  # noqa: BLE001 - OSError, but never trust that
             raise AuditWriteFailure(
                 f"audit log write failed ({type(exc).__name__}: {exc})"
@@ -619,6 +638,25 @@ class PolicyEnforcementPoint:
             clamp_to = [
                 s.target for s in grant.scopes if s.tool == proposal.tool
             ]
+        # Last look before the tool runs: the revocation check in _dispatch
+        # is milliseconds old by now, and revocation is the incident
+        # response — an operator pulling a session mid-flight must win.
+        # Refusing here writes a SECOND decision record (same digest): the
+        # trail shows allow-then-revoked, which is what happened. Residual:
+        # microseconds between this read and the exec; holding the lock
+        # across the run instead would stall revocation behind long tools.
+        if self._revocations is not None and self._revocations.revoked(
+                grant.session_id, grant.jti):
+            return self._refuse(
+                deny(DenyReason.GRANT_REVOKED,
+                     f"session {grant.session_id} (grant {grant.jti}) was "
+                     "revoked after authorization and before execution — "
+                     "the tool never ran"),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=proposal.as_dict(),
+                signals=signals,
+            )
         sandbox = self._executor.sandbox.for_action(proposal, clamp_to=clamp_to)
         try:
             result = self._executor.run(
@@ -637,6 +675,7 @@ class PolicyEnforcementPoint:
             )
             return GateResponse(
                 allowed=True,
+                ok=False,
                 error=f"tool raised {type(exc).__name__}: {exc}",
                 decision=decision,
                 audit_seq=record["seq"],
@@ -663,6 +702,7 @@ class PolicyEnforcementPoint:
             )
         return GateResponse(
             allowed=True,
+            ok=result.ok,
             output=result.output,
             error=error,
             decision=decision,

@@ -704,3 +704,60 @@ Audit 2026-12-12 (code-read; implementation not started):
   else — validated experimentally instead), `records()` streaming,
   ticket 0600, TTL-bounded replay window as the backstop, `hours`
   growth (prior goal).
+
+## G07 — Audit/token integrity: IN PROGRESS (implementation; CI pending)
+
+- C1 shipped (rollback bind): `attest_head` signs the head AND appends
+  an EVENT_CHECKPOINT attestation record; `latest_attestation` picks
+  the newest well-formed one (malformed skipped, signature NEVER
+  trusted there); `verify_checkpoint` fails when the file is older
+  than the log's latest valid attestation ("rolled back"), fails
+  when the winner's signature is bad ("bind itself was forged").
+  Append-then-save: a crash between record and file fails closed and
+  heals on the next checkpoint re-run (proven). File+log BOTH rolled
+  back stays undetectable — needs the external anchor, out of scope.
+- C2 shipped (fsync every durable write, dir-fsync every new name):
+  new `isolation.fsync_dir` (best-effort: exotic filesystems may
+  refuse directory fds — file fsync is the process-crash cover);
+  wired into spend + revoke appends, budget reserve, ticket save,
+  checkpoint save, keypair create, key rotation moves, audit-log
+  creation, and log-rotate's archive replace. Each path pinned by an
+  fsync-counting test (wiring guard, honestly labeled — true
+  power-loss tolerance needs fault injection, G09).
+- C3 shipped (recheck-before-exec): `_permit` re-reads the revocation
+  list immediately before `executor.run`; a mid-flight pull writes a
+  SECOND decision record (same digest, allow-then-revoked — the truth)
+  and the tool never runs. Residual µs documented in code (holding
+  the lock across execution would stall incident response behind
+  long tools — the worse trade).
+- C4 shipped (`gate keys rotate` ceremony): refuses over a broken
+  chain, corrupt checkpoint file, or uncheckpointed records (evidence
+  first — re-sealing would bury it); moves the old pair aside
+  UNPARSED into `rotated-<stamp>/` (0700, modes preserved), so
+  rotation works on a loose-permissioned key that `load` refuses
+  (proven); appends EVENT_KEY_ROTATION with backup name + old/new
+  key SHA256 fingerprints; re-attests under the new key. Old tokens
+  die by key mismatch through the real CLI path (proven: same
+  proposal allows before, denies after). The loose-key error now
+  names the command.
+- C5 shipped (`redact.py` leaf + `_record` choke point): JWT shape,
+  PEM-private blocks, key=value secrets scrubbed from a COPY of
+  every decision and outcome body (digest still binds true bytes).
+  Proven with a genuinely minted token in tool stderr. Tickets stay
+  byte-exact (0600, operator-owned — the reviewer needs the true
+  bytes; documented tradeoff, proven both directions).
+- C6 shipped (authz/execution split): `GateResponse.ok: bool | None`
+  (None = never ran); `as_agent_message` carries a failure note so
+  the model cannot read an empty failed run as success; CLI prints
+  EXEC FAILED and exits 1 on allowed+failed. Denial stays ok=None.
+
+Tests: `tests/test_g07_integrity.py` (30: rollback alarm, crash-heal,
+forged/malformed attestation, 8 fsync wirings, mid-flight recheck +
+control, 5 rotation incl. unloadable-key + token-death + refusals,
+redact unit + real-token stderr + ticket-exactness, ok-split x3).
+PEP tests use a stub executor (no sandbox backend needed — nothing
+skips). Two test bugs caught by the suite itself (JSON-escaped
+marker, use-before-mint), fixed in the tests.
+
+- Local: `pytest -q` exit 0, `474 passed, 24 skipped` (was 444/24:
+  +30 G07). Skips unchanged (22 model + 2 platform).

@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from .isolation import fsync_dir
+
 GENESIS = "0" * 64
 
 # Records the PEP writes. Kept as a closed vocabulary so the P1 dashboard has
@@ -39,6 +41,8 @@ EVENT_EXECUTION = "execution"      # what actually happened after an allow
 EVENT_ESCALATION = "escalation"    # ticket opened / approved / rejected
 EVENT_SESSION = "session"          # session opened
 EVENT_ROTATION = "rotation"        # this file continues a rotated-out predecessor
+EVENT_CHECKPOINT = "checkpoint"    # operator attested the head (rollback bind)
+EVENT_KEY_ROTATION = "key_rotation"  # signing keypair replaced
 
 
 class CheckpointError(Exception):
@@ -80,6 +84,7 @@ class AuditLog:
             # being casually world-writable.
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(fd)
+            fsync_dir(self.path)
 
     def append(self, event: str, body: dict[str, Any]) -> dict[str, Any]:
         """Seal one record onto the chain. Returns the sealed record.
@@ -296,6 +301,7 @@ class AuditLog:
                     )
                 fh.flush()
                 os.replace(self.path, archive)
+                fsync_dir(archive)
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         fresh = AuditLog(self.path)
@@ -393,6 +399,7 @@ class CheckpointStore:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
+        fsync_dir(self.path)
 
 
 def sign_head(log: "AuditLog", private_key: Any) -> Checkpoint:
@@ -411,6 +418,48 @@ def sign_head(log: "AuditLog", private_key: Any) -> Checkpoint:
     signature = private_key.sign(checkpoint.signing_material()).hex()
     return Checkpoint(seq=seq, hash=head, signed_at=checkpoint.signed_at,
                       signature=signature)
+
+
+def attest_head(log: "AuditLog", private_key: Any) -> Checkpoint:
+    """Sign the head AND record the attestation in the log. Operator-side.
+
+    The checkpoint file alone cannot detect its own rollback — restoring
+    an older file re-opens truncation below it. The attestation record
+    binds file to log: `verify_checkpoint` fails when the file is older
+    than the log's latest attested head. The record goes in BEFORE the
+    caller saves the file (append-then-save): a crash between the two
+    fails closed (stale file vs fresh attestation alarms until the next
+    checkpoint), where the reverse order would fail open.
+    """
+    checkpoint = sign_head(log, private_key)
+    log.append(EVENT_CHECKPOINT, {"checkpoint": checkpoint.as_dict()})
+    return checkpoint
+
+
+def latest_attestation(records: list[dict[str, Any]]) -> "Checkpoint | None":
+    """Newest well-formed attestation in already-read records, or None.
+
+    Parsing only — malformed entries are skipped, and the winner's
+    SIGNATURE is checked by `verify_checkpoint` (which holds the public
+    key), never trusted here. That check matters: without it an attacker
+    who can append could plant attestation@999 and turn every verify
+    into a false rollback alarm.
+    """
+    best: Checkpoint | None = None
+    for record in records:
+        if record.get("event") != EVENT_CHECKPOINT:
+            continue
+        raw = record.get("body", {}).get("checkpoint", {})
+        try:
+            candidate = Checkpoint(
+                seq=int(raw["seq"]), hash=str(raw["hash"]),
+                signed_at=int(raw["signed_at"]),
+                signature=str(raw["signature"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if best is None or candidate.seq > best.seq:
+            best = candidate
+    return best
 
 
 def verify_checkpoint(
@@ -461,6 +510,27 @@ def verify_checkpoint(
             f"record {checkpoint.seq} does not match the signed checkpoint — "
             "history was rewritten below it",
         )
+
+    attested = latest_attestation(records)
+    if attested is not None:
+        try:
+            public_key.verify(bytes.fromhex(attested.signature),
+                              attested.signing_material())
+        except Exception:  # noqa: BLE001 - InvalidSignature and friends
+            return VerifyResult(
+                False, len(records), checkpoint.seq,
+                f"log record attests head {attested.seq} but the attestation "
+                "signature is not valid — the rollback bind itself was forged",
+            )
+        if attested.seq > checkpoint.seq:
+            return VerifyResult(
+                False, len(records), checkpoint.seq,
+                f"checkpoint file attests record {checkpoint.seq} but the log "
+                f"holds a valid attestation of record {attested.seq} — the "
+                "checkpoint file was rolled back (or a checkpoint run "
+                "crashed between its record and its file: re-run "
+                "`gate audit checkpoint`)",
+            )
 
     unattested = len(records) - checkpoint.seq
     return VerifyResult(
