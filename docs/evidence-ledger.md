@@ -352,7 +352,7 @@ spawn-layer pass.
   backends, proven by `verify()` + unconditional independence test on
   both platforms.
 
-## G04 — Filesystem security: IN PROGRESS (implementation complete, CI pending)
+## G04 — Filesystem security: VERIFIED
 
 Three mechanisms, each probed before being encoded:
 
@@ -420,3 +420,15 @@ ticket). All plant-then-use, zero timing dependence.
   `os.lseek(fd, 0, SEEK_SET)` arity — my bug, fixed, then full green.
   Baseline re-verified identical-profile on clean worktree before
   claiming zero regressions.
+- Run 48974993756 (commit 91a3f35): 4/4 SUCCESS, every job `396
+  passed, 24 skipped` — first green exercise of the Linux-only legs
+  (`verified-fd` exec via `/proc/self/fd/N`, `/proc/self/fd`
+  reverse lookup) and the macOS legs (`F_GETPATH`, `verified-path`)
+  on both Python versions. Skip count unchanged (22 model-gated + 2
+  platform): zero new skips, zero assertions weakened. G04 complete:
+  parent→symlink escape closed, special-file swaps refused without
+  hangs, hardlink plants refused on both read and write paths,
+  executable substitution bound to bytes (fd-pinned on Linux,
+  re-verified with a stated µs residual on macOS), and the
+  truncate-before-verify destruction the new tests caught is fixed
+  at root cause.
