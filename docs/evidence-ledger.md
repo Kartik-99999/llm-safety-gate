@@ -606,7 +606,7 @@ Audit 2026-12-12 (code-read + probes; implementation not started):
   branch in the kill path is worse than the corner); relative-escape
   binds (pre-existing G03 shape, unchanged).
 
-## G06 — Resource containment: IN PROGRESS (implementation complete, CI pending)
+## G06 — Resource containment: VERIFIED
 
 - B1 shipped (`tools/shell._communicate_bounded`): selector-drained
   stdout/stderr, non-blocking, 0.1s quantum against a monotonic
@@ -651,3 +651,14 @@ ever had (none existed).
 
 - Local: `pytest -q` exit 0, `444 passed, 24 skipped` (was 429/24:
   +14 G06, +1 CLI). Skips unchanged (22 model + 2 platform).
+- Run 48981735372 (commit 553de17): 2/2 macOS green + 2/2 Linux red
+  on exactly one test (`test_a_timeout_reaps_grandchildren_too`):
+  the SIGKILLed grandchild was a zombie unreaped by Docker's PID 1,
+  so `kill(pid, 0)` succeeded — a test artifact, not a cleanup
+  failure (reaping orphans is init's job; the gate guarantees kill,
+  not reap). Fixed in the test (dead-or-zombie via /proc + ps,
+  brief poll for async delivery, state in the failure message), no
+  product change. Run 48982176684 (commit 6e84d7c): 4/4 SUCCESS,
+  every job `444 passed, 24 skipped`. G06 complete: streaming caps
+  with kill, 16MB ceiling, session budgets, rlimits both layers,
+  descendant cleanup proven, small bounds closed.
