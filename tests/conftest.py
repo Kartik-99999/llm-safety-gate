@@ -154,7 +154,11 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
         SandboxSpec(
             writable=_roots(policy, "fs.write"),
             readable=_roots(policy, "fs.read"),
-            runtime=(*default_runtime_paths(), *package_path_entry()),
+            runtime=(
+                *default_runtime_paths(),
+                *package_path_entry(),
+                *_roots(policy, "shell.exec"),
+            ),
         ),
     )
     gate = PolicyEnforcementPoint(

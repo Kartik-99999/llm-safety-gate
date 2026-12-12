@@ -94,8 +94,12 @@ def default_runtime_paths() -> tuple[Path, ...]:
         Path("/System/Library"),
         Path("/Library/Developer"),
         Path("/opt/homebrew"),
-        Path("/dev/null"),
-        Path("/dev/urandom"),
+        # Deliberately NOT /dev/null or /dev/urandom: bwrap mounts --ro-bind
+        # with nodev, so a bound device node opens with EACCES — which
+        # surfaces as the child's stdin redirect failing. `--dev /dev`
+        # already provides working null/zero/full/random nodes. (The macOS
+        # backend never reads this list at all; it allows the null devices
+        # explicitly in its profile.)
     ]
     return tuple(p for p in candidates if p.exists())
 
@@ -459,7 +463,16 @@ class Sandbox:
         spec = SandboxSpec(
             writable=_roots(policy, "fs.write"),
             readable=_roots(policy, "fs.read"),
-            runtime=(*default_runtime_paths(), *package_path_entry()),
+            # Plus the allowlisted shell binaries themselves: inside a mount
+            # namespace a binary that was never bound does not exist, so an
+            # authorized shell.exec would die at spawn. These are exactly the
+            # binaries policy authorizes — least privilege preserved, since
+            # nothing else executable is visible in the child.
+            runtime=(
+                *default_runtime_paths(),
+                *package_path_entry(),
+                *_roots(policy, "shell.exec"),
+            ),
         )
         backend = detect_backend()
         if verify:

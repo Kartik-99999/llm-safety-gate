@@ -608,6 +608,14 @@ class PolicyEnforcementPoint:
             if parent is not None:
                 writable.append(parent)
         elif proposal.tool == "shell.exec":
+            # The approved binary itself: inside a mount namespace a binary
+            # that was never bound does not exist. Policy-listed binaries
+            # are already in the spec; this covers one-shots naming anything
+            # else the operator approved. Read-only: execution needs +x, not
+            # +w, and the target was normalized (resolved) before approval.
+            binary = Path(proposal.target)
+            if binary.is_file():
+                readable.append(binary)
             cwd = proposal.args.get("cwd")
             if isinstance(cwd, str):
                 parent = _existing_dir(Path(cwd))
