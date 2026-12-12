@@ -21,10 +21,14 @@ from safety_gate.tokens import (
 )
 from safety_gate.watcher import Watcher
 
-# Binaries that exist on both macOS and Linux and are not symlinks on either.
-ALLOWED_BIN = "/bin/ls"
-DENIED_BIN = "/bin/cat"
-SHELL_BIN = "/bin/sh"
+# Binaries that exist on both macOS and Linux, resolved to canonical paths at
+# import: on merged-/usr Linux /bin is a symlink to /usr/bin, and the product
+# resolves before matching — so the constants must already be resolved, or
+# the policy (exact match) and the normalized proposal disagree. Found in G01,
+# the first Linux run of this suite.
+ALLOWED_BIN = str(Path("/bin/ls").resolve())
+DENIED_BIN = str(Path("/bin/cat").resolve())
+SHELL_BIN = str(Path("/bin/sh").resolve())
 
 
 @pytest.fixture
