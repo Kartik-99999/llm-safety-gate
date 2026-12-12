@@ -36,7 +36,7 @@ from typing import Any
 import jwt
 
 from .decision import DenyReason
-from .isolation import fsync_dir
+from .isolation import ensure_regular_file, fsync_dir
 from .policy import ARG_CONSTRAINTS, KNOWN_TOOLS, Policy, TargetMatcher
 
 ISSUER = "safety-gate/session-broker"
@@ -383,6 +383,7 @@ class SpendLedger:
         with fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
+                ensure_regular_file(fh)
                 fh.seek(0)
                 for line in fh:
                     if line.strip() == jti:
@@ -412,6 +413,7 @@ class SpendLedger:
         with fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
             try:
+                ensure_regular_file(fh)
                 return any(line.strip() == jti for line in fh)
             except OSError:
                 return True
@@ -454,6 +456,7 @@ class RevocationList:
         with open(self.path, "a+", encoding="utf-8", errors="replace") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
+                ensure_regular_file(fh)
                 fh.seek(0)
                 for line in fh:
                     if line.strip() == entry:
@@ -480,6 +483,7 @@ class RevocationList:
         with fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
             try:
+                ensure_regular_file(fh)
                 entries = {line.strip() for line in fh if line.strip()}
             except OSError:
                 return True

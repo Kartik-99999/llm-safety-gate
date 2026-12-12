@@ -77,7 +77,8 @@ def test_alg_none_token_is_refused(tmp_path, policy_path, workspace):
     payload. The verifier pins EdDSA and must not even look at it."""
     gate = make_stub_gate(tmp_path, policy_path, workspace)
     payload = gate.token.split(".")[1]
-    none_token = f"{_b64url(b'{\"alg\":\"none\",\"typ\":\"JWT\"}')}.{payload}."
+    none_header = _b64url(b'{"alg":"none","typ":"JWT"}')
+    none_token = f"{none_header}.{payload}."
     response = _denied_without_running(gate, none_token)
     assert response.decision.reason == DenyReason.INVALID_GRANT.value
 

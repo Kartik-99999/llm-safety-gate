@@ -353,6 +353,26 @@ def ensure_private_dir(path: str | Path) -> Path:
     return resolved
 
 
+def ensure_regular_file(fh: Any) -> None:
+    """Refuse to run a trusted-state read loop over a non-regular file.
+
+    `open()` succeeds on devices, but line iteration over /dev/full or
+    /dev/zero never terminates (no newlines, infinite NULs) — a hang
+    that eats RAM until the OOM killer fires (observed: Linux CI exit
+    137). fstat the OPEN fd, never the path: the check must bind to
+    the file actually read. Raises OSError so dispatch-path callers
+    take their existing fail-closed branch and operator-path callers
+    fail loudly; a fifo that blocks at open() itself is NOT covered
+    (that needs O_NONBLOCK surgery — recorded residual).
+    """
+    try:
+        regular = stat_mod.S_ISREG(os.fstat(fh.fileno()).st_mode)
+    except OSError:
+        regular = False
+    if not regular:
+        raise OSError(f"{getattr(fh, 'name', '?')}: not a regular file")
+
+
 def fsync_dir(path: str | Path) -> None:
     """Durability for a new name: fsync the containing directory so a
     create/rename survives an OS crash, not just a process one. Best-effort

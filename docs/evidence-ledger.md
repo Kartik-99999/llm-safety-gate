@@ -943,4 +943,29 @@ passthrough (PDP denies by name); redaction precision-over-recall
   Coverage (src): 90% (379/3776 missed); dashboard 100%.
   Remaining misses are the audited blind spots (child-executed
   tool legs, Linux-only lines on this mac leg, model lane).
-- CI: pending (commit SHA + run number recorded on green).
+- Run 48993125360 (commit 82511cc): macOS 3.12 green; the other
+  three red on two causes. (1) Both 3.11 jobs: SyntaxError at
+  collection — `test_g09_adversarial.py:80` put `\"` escapes inside
+  an f-string expression (3.12-only). Fixed by hoisting the bytes
+  literal; repo-wide grep for backslash/nested-quote f-strings and
+  other 3.12-only syntax came back clean (no 3.11 interpreter
+  locally — CI is the proof). (2) Linux 3.12: exit 137 (OOM-killed)
+  in `test_g09_faults.py` — the /dev/full test: reads from /dev/full
+  yield infinite NULs with no newlines, so `try_spend`'s
+  open-then-read-all loop accumulated one unbounded line until the
+  killer fired. Root fix, not test surgery:
+  `isolation.ensure_regular_file` (fstat-on-the-open-fd S_ISREG,
+  OSError on refusal) wired into all five dispatch-path ledger
+  reads (spend/try+is, revoke/add+consulted, budget reserve) —
+  fail-closed per each method's documented semantics, loud OSError
+  on the operator revoke path. The /dev/full test now pins
+  immediate refusal (kept, Linux-only); the TRUE write branch gets
+  a deterministic cross-platform proxy-fault test (ENOSPC at
+  write, ledger byte-exact after); symlink-to-/dev/zero pins cover
+  all five reads. Load-bearing proven locally by temporary revert:
+  unguarded symlink test → exit 137 (same signature as CI).
+  Residuals recorded: fifo-that-blocks-at-open (needs O_NONBLOCK
+  surgery), audit-log-as-special-file (ESPIPE out of append /
+  writes to /dev/zero silently discarded — trusted-state
+  compromise shape, G02 non-goal, needs its own design decision).
+- CI re-run: pending (SHA + run number recorded on green).

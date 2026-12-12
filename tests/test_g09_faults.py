@@ -115,12 +115,83 @@ def test_ledger_reads_against_a_directory_fail_closed(tmp_path):
     assert RevocationList(tmp_path).revoked("s", "j") is True
 
 
+def test_try_spend_write_failure_fails_closed(tmp_path, monkeypatch):
+    """open OK + read OK + write raises ENOSPC: the claim is dead,
+    reported as spent, never half-recorded as available. The fault is
+    injected at write() with a delegating proxy — /dev/full cannot
+    test this branch (its reads never terminate; see below)."""
+    import errno
+
+    ledger = SpendLedger(tmp_path / "spent")
+    assert ledger.try_spend("seed") is True
+    real_open = open
+
+    class _WriteFails:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, *args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __iter__(self):  # dunders bypass __getattr__; delegate by hand
+            return iter(self._fh)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._fh.__exit__(*exc)
+
+    def fake_open(path, *args, **kwargs):
+        fh = real_open(path, *args, **kwargs)
+        if str(path) == str(ledger.path):
+            return _WriteFails(fh)
+        return fh
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    assert ledger.try_spend("j") is False
+    monkeypatch.undo()
+    assert (tmp_path / "spent").read_text() == "seed\n"
+
+
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="no /dev/full here")
-def test_try_spend_write_failure_fails_closed():
-    """/dev/full opens fine and fails the write (ENOSPC) — the claim is
-    dead, reported as spent, never half-recorded as available."""
+def test_device_ledger_fails_closed_without_reading():
+    """/dev/full opens fine but its reads never terminate (infinite NULs,
+    no newlines) — line iteration would hang eating RAM until the OOM
+    killer fires (Linux CI exit 137). The regularity guard refuses
+    before the first read: immediate False, no hang."""
     ledger = SpendLedger(Path("/dev/full"))
     assert ledger.try_spend("j") is False
+    assert ledger.is_spent("j") is True
+
+
+@pytest.mark.skipif(not Path("/dev/zero").exists(), reason="no /dev/zero here")
+def test_symlinked_device_ledgers_fail_closed_without_reading(tmp_path):
+    """A ledger path swapped for a symlink to /dev/zero (infinite NULs):
+    every dispatch-path read refuses via the regularity guard instead
+    of hanging — spend dead, revocation consulted-closed, revoke loud,
+    budget denied."""
+    ledger = SpendLedger(tmp_path / "spent")
+    (tmp_path / "spent").unlink()
+    (tmp_path / "spent").symlink_to(Path("/dev/zero"))
+    assert ledger.try_spend("j") is False
+    assert ledger.is_spent("j") is True
+
+    revoked = RevocationList(tmp_path / "revoked")
+    (tmp_path / "revoked").unlink()
+    (tmp_path / "revoked").symlink_to(Path("/dev/zero"))
+    assert revoked.revoked("s", "j") is True
+    with pytest.raises(OSError, match="not a regular file"):
+        revoked.revoke_session("s")
+
+    budget = SessionBudget(tmp_path / "budget")
+    record = tmp_path / "budget" / "s.json"
+    record.symlink_to(Path("/dev/zero"))
+    detail = budget.try_reserve("s", 0, 100, 10 ** 6)
+    assert isinstance(detail, str) and "unavailable" in detail
 
 
 # ---------------------------------------------------- budget faults

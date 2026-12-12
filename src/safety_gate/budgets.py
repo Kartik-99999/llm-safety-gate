@@ -38,7 +38,7 @@ import re
 import time
 from pathlib import Path
 
-from .isolation import fsync_dir
+from .isolation import ensure_regular_file, fsync_dir
 
 PRUNE_AFTER_SECONDS = 7 * 24 * 3600
 
@@ -82,6 +82,7 @@ class SessionBudget:
         with fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
+                ensure_regular_file(fh)
                 fh.seek(0)
                 try:
                     record = json.load(fh)
