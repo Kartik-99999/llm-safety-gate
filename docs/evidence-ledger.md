@@ -564,3 +564,44 @@ refused at approve); `test_escalation.py` +1 assertion
   (no unchecked tails), kind-typed scope, winner-loop limits with
   truthful attribution and obligations, bind derivation unified with
   the grammar, one-shot grammar backstop, default-deny throughout.
+
+## G06 — Resource containment: IN PROGRESS (audit)
+
+Audit 2026-12-12 (code-read + probes; implementation not started):
+
+- B1 (memory): `tools/shell.exec_` buffers unbounded `communicate()`
+  then truncates to 64K post-hoc — a flooding binary spikes child +
+  parent RAM first. Fix: streaming capture, kill at cap. Executor's
+  `communicate` is transitively bounded (runner JSON ≤ capped tool
+  outputs + ≤1MB proposal echo) once B2 lands — no change needed.
+- B2 (policy-value DoS): `max_bytes` has no ceiling — a 1GB policy cap
+  means a 1GB read into RAM. Fix: 16 MiB effective ceiling clamped in
+  the PDP (decisions + obligations). Reads truncate (can't know size
+  up front); writes already bounded by the 1MB proposal cap.
+- B3 (disk/actions): per-file append caps exist, but file COUNT and
+  action COUNT are unbounded (empty files, audit growth ~1KB/action).
+  Fix: per-session atomic check-and-reserve budgets (actions +
+  write bytes) in the PEP pre-decision, durable per-session files
+  (CLI processes are short-lived — memory counters would reset per
+  action). Defaults: 10k actions, 256 MiB; policy-tunable via
+  `defaults:`; new reason SESSION_BUDGET_EXHAUSTED (not escalatable).
+  Session ids are operator-supplied → ledger filenames hashed unless
+  safe (traversal test).
+- B4 (rlimits): none anywhere. Fix: `rlimits.py` leaf (stdlib-only,
+  child-safe) with preexec factory on executor + tool Popen: AS 512M
+  (Linux only), FSIZE 256M, NPROC 64, CPU timeout+30/+60. Probed on
+  macOS: NPROC enforced (EAGAIN), FSIZE enforced (EFBIG), AS refuses
+  to even set (ValueError lowering) → skipped on darwin, documented.
+  Best-effort per limit (backstop layer; timeout+killpg+caps don't
+  depend on it); a getrlimit-echo test guards application per CI
+  platform. Enforcement itself is the OS's documented job, not
+  re-proven per platform except the two macOS probes above.
+- B5 (small): `--token-file` reads unbounded (cap 64KB); dashboard
+  `recent_loud` accumulates all loud records pre-slice (deque
+  maxlen). CLI proposal path already double-bounded (argv + 1MB
+  incremental pre-auth check); audit iteration already streams;
+  `hours` growth (~70KB/year) reviewed-ok, left alone.
+- Accepted, not fixed: post-kill reaping has no abandon-timeout
+  (a D-state wedged child outlives userspace anyway; an untestable
+  branch in the kill path is worse than the corner); relative-escape
+  binds (pre-existing G03 shape, unchanged).
