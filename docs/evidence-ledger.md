@@ -46,7 +46,7 @@ without evidence.
 
 G00 verdict: **PARTIAL** (Linux execution + exact Ubuntu DENY string open → G01).
 
-## G01 — Linux CI (in progress; 4/4 green, cleanup pending)
+## G01 — Linux CI (cleanup committed; confirming 4/4 green)
 
 Root causes found (each reproduced in CI, fixed, re-run):
 
@@ -94,7 +94,19 @@ Root causes found (each reproduced in CI, fixed, re-run):
   SUCCESS (4/4 required jobs green). Linux tally: `331 passed, 24
   skipped` — identical to macOS local (`pytest -q` exit 0, 331/24).
   Skips: 22 model-gated + 2 platform-conditional, all reasoned (`-rs`).
-- Bare-runner viability: `probe-bare-runner` (continue-on-error) still
-  open — pending final reading, then removal with the other TEMPORARYs.
+- Bare-runner viability RESOLVED (run 48965890262, TEMPORARY
+  `probe-bare-runner` job, all exits quoted from CI log): `unshare
+  exit=1` (`cannot change root filesystem propagation: Permission
+  denied`) — bare runner unchanged — but `bwrap exit=0`, `backend:
+  bubblewrap`, `verify: OK`. Setuid bwrap never needed the denied op,
+  so the original red was the four product bugs + two portability
+  issues above, never environmental incapacity. Diagnosis refined:
+  root cause #1 stands as the *observed* restriction, but it did not
+  cause the red run. Containers kept for hermeticity (pinned image
+  immune to the 24.04→26.04 runner drift seen mid-mission), not
+  necessity. Probes confirmed absent: `packaging.tags`,
+  `importlib.metadata` gone; `sysconfig`+`tomllib` stdlib-read-only.
+  Probe job removed post-reading; header comment rewritten to state
+  the proven history instead of the original (wrong) conclusion.
 - G08 follow-up recorded: `verify()` net/enumerate probes are vacuous on
   Linux (exception → "blocked"); must be strengthened, not relied upon.

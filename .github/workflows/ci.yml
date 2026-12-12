@@ -4,17 +4,18 @@ on:
   push:
   pull_request:
 
-# Linux jobs run in a privileged container (see below), NOT on the bare
-# runner. Root cause, proven in G01 (run 48958519893, job 150582052926):
-# the GitHub-hosted runner user cannot perform mount-namespace operations
-# (`unshare -U -m true` -> "cannot change root filesystem propagation:
-# Permission denied"), so bubblewrap cannot run there at all. The gate then
-# correctly fails closed (231 sandbox tests skip, CLI proposes deny with
-# sandbox_unavailable) — the suite was red, not silently green.
-# A privileged container restores real user+mount namespaces, so the Linux
-# jobs exercise genuine bubblewrap confinement, as a non-root user (the
-# EACCES regression test skips as root; running the suite as root would
-# bypass it). Image digests get pinned in G10.
+# Linux jobs run in a privileged container (see below). History, kept honest:
+# the original Ubuntu red looked environmental (bare runner: `unshare -U -m`
+# -> EPERM on propagation change, run 48958519893), but the bare-runner probe
+# later showed `bwrap` exit 0 and gate `verify(): OK` (run 48965890262):
+# setuid bwrap is unaffected by that restriction, and the red was four
+# product bugs (missing loader binds, unbound package dir, nodev /dev binds,
+# unbound shell binaries) plus two test-portability issues — all fixed, with
+# the gate failing closed throughout (231 skips, 1 deny). Containers are
+# retained for hermeticity, not necessity: a pinned image (digests in G10) is
+# immune to runner-image drift such as the 24.04->26.04 move that happened
+# mid-mission. Tests run as non-root `tester`: the EACCES regression test
+# skips as root, so root execution would bypass it.
 jobs:
   test-macos:
     strategy:
@@ -69,38 +70,3 @@ jobs:
 
       - name: Run test suite
         run: su tester -c "cd '$GITHUB_WORKSPACE' && .venv/bin/python -m pytest -q -rs"
-
-  # TEMPORARY-G01, informational only: can bubblewrap run on the bare
-  # hosted runner at all? continue-on-error so it never affects the
-  # required signal. Removed once the answer is recorded in the ledger.
-  probe-bare-runner:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install bubblewrap
-        run: sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - run: pip install -e '.[dev]'
-
-      - name: Probe namespaces and gate verify()
-        run: |
-          set +e
-          unshare -U -m true 2>&1; echo "unshare exit=$?"
-          bwrap --unshare-all --ro-bind / / -- true 2>&1; echo "bwrap exit=$?"
-          python -c "
-          from safety_gate.sandbox import detect_backend, SandboxUnavailable
-          try:
-              b = detect_backend()
-              print('backend:', b.name)
-              b.verify()
-              print('verify: OK')
-          except SandboxUnavailable as exc:
-              print('verify FAILED:', exc)
-          "
-          exit 0
