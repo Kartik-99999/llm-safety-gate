@@ -80,38 +80,41 @@ class SessionBudget:
             return (f"session budget store unavailable ({exc}); refusing "
                     f"to act without accounting")
         with fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            # Guard before lock (see tokens.try_spend): the inner
+            # finally only unlocks a lock actually acquired.
             try:
                 ensure_regular_file(fh)
-                fh.seek(0)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 try:
-                    record = json.load(fh)
-                    actions = int(record.get("actions", 0))
-                    spent_bytes = int(record.get("write_bytes", 0))
-                except (ValueError, TypeError, AttributeError):
-                    actions, spent_bytes = 0, 0
-                if actions >= max_actions:
-                    return (f"session {session_id} exhausted its action "
-                            f"budget ({actions}/{max_actions} used); mint a "
-                            "new session")
-                if spent_bytes + write_bytes > max_write_bytes:
-                    return (f"session {session_id} would exceed its write "
-                            f"budget ({spent_bytes}+{write_bytes} > "
-                            f"{max_write_bytes} bytes); mint a new session")
-                fh.seek(0)
-                fh.truncate()
-                json.dump({"actions": actions + 1,
-                           "write_bytes": spent_bytes + write_bytes}, fh)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-                fsync_dir(path)
-                return None
+                    fh.seek(0)
+                    try:
+                        record = json.load(fh)
+                        actions = int(record.get("actions", 0))
+                        spent_bytes = int(record.get("write_bytes", 0))
+                    except (ValueError, TypeError, AttributeError):
+                        actions, spent_bytes = 0, 0
+                    if actions >= max_actions:
+                        return (f"session {session_id} exhausted its action "
+                                f"budget ({actions}/{max_actions} used); mint a "
+                                "new session")
+                    if spent_bytes + write_bytes > max_write_bytes:
+                        return (f"session {session_id} would exceed its write "
+                                f"budget ({spent_bytes}+{write_bytes} > "
+                                f"{max_write_bytes} bytes); mint a new session")
+                    fh.seek(0)
+                    fh.truncate()
+                    json.dump({"actions": actions + 1,
+                               "write_bytes": spent_bytes + write_bytes}, fh)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    fsync_dir(path)
+                    return None
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError as exc:
                 return (f"session budget store unavailable ({exc}); "
                         f"refusing to act without accounting")
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _prune(self) -> None:
         """Best-effort removal of week-idle records. Hygiene, not a gate:

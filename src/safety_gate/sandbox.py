@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -277,10 +278,14 @@ class Backend:
                 readable=(),
                 runtime=(*default_runtime_paths(), *package_path_entry()),
                 # The forbidden dir stands in for trusted state: the probe
-                # must fail to read it on *both* backends — by absence on
-                # bubblewrap, by explicit deny rule on sandbox-exec. A macOS
-                # backend whose deny rules silently stopped matching would
-                # read the "key" fine, and this is the check that catches it.
+                # must fail to read it on *both* backends. Honestly stated
+                # (G11 review F7): the fixture is unlisted, so default-deny
+                # refuses it regardless — this check proves unlisted paths
+                # stay unreadable, NOT that explicit deny rules match (a
+                # profile with denies removed still refuses it). Genuine
+                # explicit-deny enforcement is proven structurally by
+                # preflight's per-denied rule check plus the backend
+                # discrimination test that overlaps an allow with a deny.
                 denied=(fx.forbidden,),
             )
             self.check_confinement(spec, fx)
@@ -757,6 +762,22 @@ class SandboxExecBackend(Backend):
                     f"deny rule in the generated profile — refusing to "
                     f"execute."
                 )
+        # The read denies above backstop READS only (SBPL file-read* says
+        # nothing about file-write*): a write allow covering trusted state
+        # must be refused here, mirroring the bwrap bind-source check
+        # (G11 review F6). Parsed from the built text, not the spec, so a
+        # builder bug that invents write rules fails here too.
+        for target in _sbpl_write_targets(profile):
+            target_path = Path(target)
+            for denied_path in spec.denied:
+                if (target_path == denied_path
+                        or target_path.is_relative_to(denied_path)
+                        or denied_path.is_relative_to(target_path)):
+                    raise SandboxUnavailable(
+                        f"{self.name}: preflight: write allow {target} "
+                        f"touches denied path {denied_path} — refusing to "
+                        f"execute."
+                    )
         for broad in ("(allow file-read*)", "(allow process-exec)",
                       '(subpath "/")'):
             if broad in profile:
@@ -819,6 +840,22 @@ class SandboxExecBackend(Backend):
 
 def _sbpl_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _sbpl_write_targets(profile: str) -> list[str]:
+    """Quoted targets of every `file-write*` allow rule in a built profile.
+
+    Preflight's view of where the child may write: subpath trees and file
+    literals alike. Unescapes the builder's quoting so the comparison is
+    against real paths.
+    """
+    targets = []
+    for match in re.finditer(
+            r'\(allow file-write[a-z*-]* \((?:subpath|literal) '
+            r'"((?:[^"\\]|\\.)*)"\)',
+            profile):
+        targets.append(match.group(1).replace('\\"', '"').replace("\\\\", "\\"))
+    return targets
 
 
 def _link_forms(path: Path) -> list[Path]:

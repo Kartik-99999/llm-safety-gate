@@ -191,7 +191,17 @@ def test_garbage_line_reports_never_raises(bodies, at, garbage):
     """A garbage line anywhere: verify() reports broken (never raises),
     records() raises ValueError at most, repair() heals a torn tail and
     reports otherwise — also never raising."""
-    assume(garbage.strip())  # blank lines are skipped by design, not garbage
+    # Blank lines are skipped by design, not garbage — but the skip
+    # predicate is str.strip (Unicode: FS/GS/RS, NBSP, …) after UTF-8
+    # decode, while bytes.strip is ASCII-only. Filter exactly what the
+    # reader skips: undecodable bytes stay IN (they must report, not
+    # raise, via the UnicodeDecodeError path).
+    try:
+        _decoded = garbage.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        assume(_decoded.strip())
     # One torn line per run: repair removes a single trailing line, so
     # multi-line garbage needs re-runs — pinned separately below.
     assume(b"\n" not in garbage.strip(b"\n"))

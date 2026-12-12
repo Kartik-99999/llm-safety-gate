@@ -31,7 +31,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from conftest import ALLOWED_BIN, SHELL_BIN
+from conftest import ALLOWED_BIN, CAT_BIN, SHELL_BIN
 
 from safety_gate.normalize import (
     BINARY_PIN_MAX_BYTES,
@@ -164,6 +164,7 @@ def test_normalize_pins_the_digest_of_the_authorized_bytes():
 def test_a_binary_over_the_pinning_limit_is_not_authorized(tmp_path):
     big = tmp_path.resolve() / "huge"
     with open(big, "wb") as fh:
+        fh.write(b"\x7fELF")  # native magic: reach the size check, not F11
         fh.truncate(BINARY_PIN_MAX_BYTES + 1)
     big.chmod(0o755)
     raw = ToolProposal(tool="shell.exec", target=str(big),
@@ -213,9 +214,13 @@ def test_exec_refuses_a_proposal_without_a_pinned_digest(tmp_path):
 
 def test_exec_refuses_a_binary_substituted_after_authorization(tmp_path):
     base = tmp_path.resolve()
-    old_marker, new_marker = base / "old_ran", base / "new_ran"
-    binary = base / "tool.sh"
-    _script(binary, old_marker)
+    new_marker = base / "new_ran"
+    binary = base / "tool"
+    # Authorize real machine code (scripts are refused as targets since
+    # G11/F11); substitute a marker-touching script — the mismatch must
+    # refuse before anything executes, so the marker never lands.
+    shutil.copy(CAT_BIN, binary)
+    binary.chmod(0o755)
     pinned = normalize(ToolProposal(tool="shell.exec", target=str(binary),
                                     args={"argv": [str(binary)]}))
     # The substitution: same name, different bytes.
@@ -226,7 +231,6 @@ def test_exec_refuses_a_binary_substituted_after_authorization(tmp_path):
     assert result.ok is False
     assert "changed since authorization" in result.error
     # Neither the authorized bytes nor the substituted bytes ran.
-    assert not old_marker.exists()
     assert not new_marker.exists()
 
 
@@ -234,14 +238,18 @@ def test_exec_reports_which_bytes_ran(tmp_path):
     import sys
 
     base = tmp_path.resolve()
-    marker = base / "ran"
-    binary = base / "tool.sh"
-    _script(binary, marker)
+    data = base / "data.txt"
+    data.write_text("hello\n")
+    # Real machine code in place (scripts are refused as targets since
+    # G11/F11; a *copy* of a platform binary is SIGKILLed by macOS, so
+    # the target is the system binary itself): stdout observably proves
+    # these bytes ran, and the summary hash must equal the pin.
+    binary = Path(CAT_BIN)
     pinned = normalize(ToolProposal(tool="shell.exec", target=str(binary),
-                                    args={"argv": [str(binary)]}))
+                                    args={"argv": [str(binary), str(data)]}))
     result = exec_(pinned, {"timeout_seconds": 5})
     assert result.ok is True
-    assert marker.exists()
+    assert result.output == "hello\n"
     assert result.summary["binary_sha256"] == pinned.exec_digest
     expected_method = "verified-fd" if sys.platform == "linux" else "verified-path"
     assert result.summary["exec_method"] == expected_method

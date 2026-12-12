@@ -43,15 +43,34 @@ DEFAULT_TIMEOUT = 30
 MAX_OUTPUT_BYTES = 65_536
 
 
-def _hash_fd(fd: int) -> str:
-    """sha256 of everything readable from `fd`, from the start."""
+# Must equal normalize.BINARY_PIN_MAX_BYTES (pinned by test): the authorize-
+# time cap is meaningless if exec re-hashes without one — a binary grown
+# past it after authorize would force a multi-GB hash per dispatch. Lives
+# here rather than imported because tools/ is child-side (import closure):
+# normalize is not on the child's path.
+EXEC_HASH_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _hash_fd(fd: int, limit: int = EXEC_HASH_MAX_BYTES) -> str:
+    """sha256 of `fd` from the start, refusing past `limit` bytes.
+
+    Without the bound, a binary grown after authorization turns every
+    dispatch into a multi-GB streaming hash (G11 review F10): CPU/time
+    DoS on a hot path. Raises ValueError past the cap.
+    """
     os.lseek(fd, 0, os.SEEK_SET)
     h = hashlib.sha256()
-    while True:
-        chunk = os.read(fd, 65536)
+    remaining = limit + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(65536, remaining))
         if not chunk:
             break
         h.update(chunk)
+        remaining -= len(chunk)
+    else:
+        raise ValueError(
+            f"refusing binary: exceeds the {limit}-byte exec-time hash "
+            "limit — re-propose to authorize the current bytes")
     return h.hexdigest()
 
 
@@ -69,6 +88,14 @@ def _verified_binary(target: str, expected: str | None) -> tuple[int, str, str]:
     exec gating, so it re-executes the verified path; the residual is a
     microsecond window between the re-hash and the exec, stated plainly in
     the summary's exec_method.
+
+    Stated residual on BOTH platforms (G11 review F9): fd-exec pins the
+    inode, not the bytes — a writer to the binary swapping content between
+    the exec-time re-hash and the kernel's mapping at execve runs
+    unapproved bytes while the audit record attests the approved digest.
+    Needs a writable allowlisted binary plus a race win (retryable); the
+    sandbox still bounds what the bytes can do. Closing it needs sealed
+    memfd execution or fs-verity — future work, not this function.
     """
     if expected is None:
         raise ValueError(

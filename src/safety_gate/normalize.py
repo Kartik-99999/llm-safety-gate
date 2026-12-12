@@ -30,13 +30,26 @@ PATH_TOOLS = frozenset({"fs.read", "fs.write"})
 # legitimate allowlisted CLI tool.
 BINARY_PIN_MAX_BYTES = 64 * 1024 * 1024
 
+# First bytes the kernel will execute as machine code: ELF on Linux,
+# Mach-O (thin 32/64-bit both endians, fat/universal) on macOS. Anything
+# else with +x is a script — and a script named `ls` would execute its
+# shebang interpreter with argv the grammar validated but the script
+# ignores, bypassing the interpreter block by name (G11 review F11).
+_EXEC_MAGICS = frozenset({
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+})
+
 
 def _hash_binary(path: Path) -> str:
     """sha256 of the bytes at `path`, opened race-consciously.
 
     O_NOFOLLOW (a swapped-in link fails closed), O_NONBLOCK (a swapped-in
     fifo cannot hang authorization), S_ISREG on the fd (only regular files
-    are hashable bytes). Raises NormalizationError on anything else.
+    are hashable bytes), and an executable-magic check (only machine code
+    is pinnable — no scripts). Raises NormalizationError on anything else.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -52,6 +65,16 @@ def _hash_binary(path: Path) -> str:
         if not stat_mod.S_ISREG(st.st_mode):
             raise NormalizationError(
                 f"target {path} is not a regular file — refusing to pin")
+        try:
+            magic = os.read(fd, 4)
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError as exc:
+            raise NormalizationError(
+                f"target {path} cannot be read for pinning: {exc}") from exc
+        if magic not in _EXEC_MAGICS:
+            raise NormalizationError(
+                f"target {path} is not a native executable (unrecognized "
+                "magic) — scripts cannot be allowlisted by binary name")
         h = hashlib.sha256()
         remaining = BINARY_PIN_MAX_BYTES + 1
         while remaining > 0:

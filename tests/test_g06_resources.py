@@ -25,6 +25,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from conftest import SHELL_BIN
 
 from safety_gate.budgets import SessionBudget
 from safety_gate.decision import DenyReason
@@ -144,11 +145,13 @@ def test_a_timeout_reaps_grandchildren_too(tmp_path):
     base = tmp_path.resolve()
     script = base / "spawner.sh"
     script.write_text(
-        "#!/bin/sh\necho $$ > parent.pid\nsleep 30 & echo $! > child.pid\nwait\n")
-    script.chmod(0o755)
+        "echo $$ > parent.pid\nsleep 30 & echo $! > child.pid\nwait\n")
+    # Scripts are refused as direct targets since G11/F11: the pinned
+    # target is the interpreter binary, the script an argument — the
+    # descendant-cleanup shape under test is unchanged.
     proposal = normalize(ToolProposal(
-        tool="shell.exec", target=str(script),
-        args={"argv": [str(script)], "cwd": str(base)}))
+        tool="shell.exec", target=SHELL_BIN,
+        args={"argv": [SHELL_BIN, str(script)], "cwd": str(base)}))
     result = exec_(proposal, {"timeout_seconds": 2})
     assert result.ok is False
     assert result.summary["timed_out"] is True

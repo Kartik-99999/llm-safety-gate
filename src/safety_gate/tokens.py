@@ -356,6 +356,24 @@ def _ensure_private_file(path: Path) -> None:
     fsync_dir(path)
 
 
+def _open_ledger_read(path: Path):
+    """Open a ledger for reading without blocking on fifos.
+
+    Plain `open(path, "r")` is `O_RDONLY`, which blocks on a fifo with no
+    writer — before `ensure_regular_file` ever runs, hanging dispatch
+    instead of failing closed (G11 review F1). `O_NONBLOCK` makes the
+    open itself non-blocking (a no-op for subsequent reads on regular
+    files); the regularity guard then refuses the fifo. Callers keep
+    their existing `except OSError` fail-closed branches.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        return open(fd, encoding="utf-8", errors="replace", closefd=True)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class SpendLedger:
     """Records which one-shot grants have been used.
 
@@ -381,44 +399,52 @@ class SpendLedger:
         except OSError:
             return False
         with fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            # Guard before lock: flock raises on some non-regular files
+            # (fifos on macOS: Errno 45), so the refusal precedes it; the
+            # inner finally only unlocks a lock actually acquired — even
+            # LOCK_UN raises on a fifo (G11 review F1).
             try:
                 ensure_regular_file(fh)
-                fh.seek(0)
-                for line in fh:
-                    if line.strip() == jti:
-                        return False
-                fh.write(f"{jti}\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-                return True
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    fh.seek(0)
+                    for line in fh:
+                        if line.strip() == jti:
+                            return False
+                    fh.write(f"{jti}\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    return True
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 # Written bytes may or may not have landed; either way the
                 # claim is dead — a partial line can never equal a full jti
                 # on a later read, and a landed one reads as spent.
                 return False
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def is_spent(self, jti: str) -> bool:
         if not self.path.exists():
             return False
         try:
-            fh = open(self.path, encoding="utf-8", errors="replace")
+            fh = _open_ledger_read(self.path)
         except OSError:
             # Unreadable is not unspent: fail closed. (A deletion racing
             # the exists() check lands here too — also closed, the safe
             # side for a single-use grant.)
             return True
         with fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            # Guard before lock (see try_spend): the inner finally only
+            # unlocks a lock actually acquired.
             try:
                 ensure_regular_file(fh)
-                return any(line.strip() == jti for line in fh)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                try:
+                    return any(line.strip() == jti for line in fh)
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 return True
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class RevocationList:
@@ -454,9 +480,13 @@ class RevocationList:
         # raise to the CLI, loudly: a revoke that did not land must not
         # read as done.)
         with open(self.path, "a+", encoding="utf-8", errors="replace") as fh:
+            # Guard before lock (see try_spend): flock raises on some
+            # non-regular files, and the refusal must precede it. Loud
+            # OSError either way — the operator-path contract. The
+            # finally only unlocks a lock actually acquired.
+            ensure_regular_file(fh)
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
-                ensure_regular_file(fh)
                 fh.seek(0)
                 for line in fh:
                     if line.strip() == entry:
@@ -477,16 +507,20 @@ class RevocationList:
         if not self.path.exists():
             return False
         try:
-            fh = open(self.path, encoding="utf-8", errors="replace")
+            fh = _open_ledger_read(self.path)
         except OSError:
             return True
         with fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+            # Guard before lock (see try_spend): the inner finally only
+            # unlocks a lock actually acquired.
             try:
                 ensure_regular_file(fh)
-                entries = {line.strip() for line in fh if line.strip()}
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+                try:
+                    entries = {line.strip() for line in fh
+                               if line.strip()}
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 return True
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         return f"session:{session_id}" in entries or f"jti:{jti}" in entries

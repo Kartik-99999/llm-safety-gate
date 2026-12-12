@@ -670,9 +670,12 @@ def broken_pdp(monkeypatch):
 
 
 def test_a_forced_read_of_the_signing_key_still_fails(harness, broken_pdp):
-    """The PDP says yes; the OS says no. On Linux the key file is absent from
-    the mount namespace (never bound); on macOS the trusted-state read-deny
-    refuses it. Either way no key byte may come back."""
+    """The PDP says yes; the OS says no. Outcome pinned, mechanism not
+    attributed (G11 review F7): the clamp drops the ungranted key path,
+    so default-deny refuses on both backends — absence on Linux, the
+    narrowed profile on macOS. Explicit-deny-beats-allow is proven
+    separately by the backend discrimination test with overlapping
+    allow+deny; no key byte may come back either way."""
     key = harness.key_dir / PRIVATE_KEY_NAME
     response = harness.gate.dispatch(
         {"tool": "fs.read", "target": str(key)},

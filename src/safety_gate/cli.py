@@ -726,7 +726,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
             log, CheckpointStore(state_dir / "audit.checkpoint").load(),
             load_public_key(key_dir),
         )
-    except CheckpointError as exc:
+    except (CheckpointError, ValueError) as exc:
+        # ValueError: verify_checkpoint's documented precondition — the log
+        # has unreadable lines, so no checkpoint verdict is possible. The
+        # dashboard still renders (that is its purpose on a damaged log);
+        # the checkpoint row reports unknown, not clean (G11 review F8).
         from .audit import VerifyResult
 
         checkpoint_result = VerifyResult(False, 0, None, str(exc))

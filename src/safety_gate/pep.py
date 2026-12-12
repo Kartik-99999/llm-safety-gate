@@ -517,6 +517,12 @@ class PolicyEnforcementPoint:
         the record for the real lane and a visible stray key for the typo —
         rather than a log that looks exactly like a clean run.
         """
+        # Out-of-contract input (a str, list, int) must degrade to
+        # not_consulted like a sick lane, not escape as TypeError out of
+        # dispatch (G11 review F5). Flags can only ever add scrutiny, so
+        # dropping garbage matches the §4 direction.
+        if not isinstance(signals, Mapping):
+            signals = {}
         supplied = dict(signals or {})
         resolved: dict[str, Signal] = {}
         for lane in LANES:
@@ -558,14 +564,17 @@ class PolicyEnforcementPoint:
         )
 
         # Ticket creation is outside the audit-write guarantee: the decision
-        # above is already durable, so a broken escalation store degrades to
-        # "denied without a ticket" rather than escaping as an uncaught
-        # OSError out of what should be a total function.
+        # above is already durable, so a broken escalation store — or a
+        # proposal whose args are not JSON-serializable (in-process callers
+        # are not JSON-typed) — degrades to "denied without a ticket"
+        # rather than escaping out of what should be a total function
+        # (G11 review F2). The detail says which, so the degraded shape
+        # is visible, not silent.
         ticket: Ticket | None = None
         if proposal is not None and decision.reason in ESCALATABLE:
             try:
                 ticket = self._escalations.open_ticket(session_id, proposal, decision)
-            except OSError as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 decision = replace(
                     decision,
                     detail=decision.detail
@@ -600,9 +609,15 @@ class PolicyEnforcementPoint:
     ) -> GateResponse:
         # Precondition: dispatch step 6 refuses without an executor, and it
         # is the only caller — nothing reaches execution unconfined. Bound
-        # to a local: attribute narrowing would not survive the calls below.
+        # to a local (attribute narrowing would not survive the calls
+        # below) and raised explicitly: an `assert` vanishes under
+        # `python -O`, and a control that can be optimized away is not a
+        # control (G11 review F4).
         executor = self._executor
-        assert executor is not None  # noqa: S101
+        if executor is None:
+            raise AssertionError(
+                "reached execution without an executor — dispatch step 6 "
+                "is the only caller and must have refused first")
         # This write is the gate on execution, not a note taken alongside it.
         # If it raises, AuditWriteFailure propagates out of dispatch and the
         # tool below is never reached.
@@ -683,6 +698,24 @@ class PolicyEnforcementPoint:
                     DenyReason.SANDBOX_UNAVAILABLE,
                     "the action's sandbox failed its confinement check, so "
                     f"this action cannot be confined and will not run: {exc}",
+                ),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=proposal.as_dict(),
+                signals=signals,
+            )
+        except IsolationError as exc:
+            # The derived spec touches trusted state (deployment bug or a
+            # post-check race): same class as step 6b's refusal — no human
+            # approval can reach trusted state, so no ticket either
+            # (G11 review F3). NOT_ESCALATABLE, not SANDBOX_UNAVAILABLE:
+            # misattributing a deployment bug to the sandbox is exactly
+            # what the from_paths comment warns against.
+            return self._refuse(
+                deny(
+                    DenyReason.NOT_ESCALATABLE,
+                    "the action's sandbox spec touches trusted state "
+                    f"({exc}) — fix the deployment; this cannot be approved",
                 ),
                 session_id=grant.session_id,
                 proposal=proposal,

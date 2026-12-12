@@ -18,6 +18,8 @@ commands/flags deny. Reason mapping, pinned throughout:
 
 from __future__ import annotations
 
+import shutil
+
 from conftest import ALLOWED_BIN, CAT_BIN, DATE_BIN, WC_BIN
 
 from safety_gate.decision import DenyReason
@@ -369,7 +371,9 @@ def test_cat_of_an_out_of_scope_file_denies_as_scope(tmp_path):
 
 def test_a_binary_without_a_schema_denies_as_uninterpretable(tmp_path):
     tool = tmp_path.resolve() / "mystery-tool"
-    tool.write_text("#!/bin/sh\necho hi\n")
+    # Real machine code (names drive schema selection; bytes only need
+    # native magic — scripts are refused as targets since G11/F11).
+    shutil.copy(CAT_BIN, tool)
     tool.chmod(0o755)
     ws = tmp_path.resolve()
     policy = _shell_policy(ws, str(tool))
@@ -389,7 +393,9 @@ def test_write_paths_need_write_scope_not_read_scope(tmp_path, monkeypatch):
     write operand under a read-only session fails even when the names
     line up, and passes with write scope held."""
     tool = tmp_path.resolve() / "ttouch"
-    tool.write_text("#!/bin/sh\ntouch \"$1\"\n")
+    # Real machine code (names drive schema selection; bytes only need
+    # native magic — scripts are refused as targets since G11/F11).
+    shutil.copy(CAT_BIN, tool)
     tool.chmod(0o755)
     ws = tmp_path.resolve()
     monkeypatch.setitem(SCHEMAS, "ttouch", Schema(
@@ -517,7 +523,9 @@ def test_oneshot_for_uninterpretable_argv_dies_at_use(harness):
 
 def test_oneshot_for_an_unknown_binary_dies_at_use(harness, tmp_path):
     tool = tmp_path.resolve() / "mystery-tool"
-    tool.write_text("#!/bin/sh\necho hi\n")
+    # Real machine code (names drive schema selection; bytes only need
+    # native magic — scripts are refused as targets since G11/F11).
+    shutil.copy(CAT_BIN, tool)
     tool.chmod(0o755)
     raw = {"tool": "shell.exec", "target": str(tool),
            "args": {"argv": [str(tool)], "cwd": str(harness.workspace)}}
@@ -566,7 +574,9 @@ def test_an_equals_form_path_value_is_bound(tmp_path, monkeypatch):
     test-only schema with a path-valued long proves the grammar feeds
     the binds."""
     tool = tmp_path.resolve() / "treader"
-    tool.write_text("#!/bin/sh\ncat \"$1\"\n")
+    # Real machine code (names drive schema selection; bytes only need
+    # native magic — scripts are refused as targets since G11/F11).
+    shutil.copy(CAT_BIN, tool)
     tool.chmod(0o755)
     ws = tmp_path.resolve()
     data = ws / "data"
