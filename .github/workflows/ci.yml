@@ -25,6 +25,34 @@ jobs:
 
       - run: pip install -e '.[dev]'
 
+      # TEMPORARY-G01: diagnose why the bubblewrap backend fails on this
+      # runner. Removed once G01 lands a root-cause fix.
+      - name: Diagnose sandbox prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          uname -a
+          bwrap --version
+          echo "--- userns knobs ---"
+          cat /proc/sys/kernel/unprivileged_userns_clone 2>&1 || true
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
+          cat /proc/sys/user/max_user_namespaces 2>&1 || true
+          echo "--- raw namespace probes ---"
+          unshare -U -m true; echo "unshare -U -m exit=$?"
+          bwrap --unshare-all -- true; echo "bwrap --unshare-all exit=$?"
+          echo "--- gate verify() with full error ---"
+          python -c "
+          from safety_gate.sandbox import detect_backend, SandboxUnavailable
+          try:
+              b = detect_backend()
+              print('backend:', b.name)
+              b.verify()
+              print('verify: OK')
+          except SandboxUnavailable as exc:
+              print('verify FAILED:', exc)
+          "
+
       # Classifier corpus tests skip without gated weights / Ollama; the
       # offline suite (authorization, audit, sandbox, escalation) must pass.
-      - run: python -m pytest -q
+      # -rs prints every skip reason: silent mass-skips are how a red
+      # platform hides (G01), and every skip must be reported (G09).
+      - run: python -m pytest -q -rs
