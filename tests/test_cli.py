@@ -13,6 +13,7 @@ scripted caller notices.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -206,6 +207,28 @@ def test_the_approval_prompt_shows_the_exact_action(gate_home, capsys, monkeypat
     assert str(gate_home["outside"] / "s.txt") in out
     assert "digest" in out
     assert "fs.read" in out
+
+
+def test_the_approval_prompt_shows_the_pinned_binary_digest(gate_home, capsys, monkeypatch):
+    """A shell approval binds bytes, not just a path: the prompt shows the
+    digest pinned at authorize time, so a substituted binary cannot ride an
+    approval that was minted for other bytes."""
+    binary = str(Path("/bin/cat").resolve())
+    token = _token(gate_home, capsys)
+    _run(gate_home, "propose",
+         json.dumps({"tool": "shell.exec", "target": binary,
+                     "args": {"argv": [binary, "--version"]}}),
+         "--token", token, "--no-classifier")
+    capsys.readouterr()
+    store = EscalationStore(gate_home["state"] / "escalations")
+    pending = store.list(status=PENDING)
+    assert len(pending) == 1
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "no")
+    _run(gate_home, "escalations", "approve", pending[0].ticket_id)
+
+    out = capsys.readouterr().out
+    expected = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+    assert f"binary sha256: {expected}" in out
 
 
 def test_a_ticket_cannot_be_approved_twice(gate_home, capsys, monkeypatch):

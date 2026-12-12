@@ -399,6 +399,10 @@ def cmd_escalations(args: argparse.Namespace) -> int:
     print("=" * 68)
     print("APPROVING THIS EXACT ACTION — nothing else:")
     print(json.dumps(ticket.proposal, indent=2, sort_keys=True))
+    if isinstance(ticket.proposal, dict) and ticket.proposal.get("exec_digest"):
+        # The grant binds these bytes, not just the path: a substituted
+        # binary invalidates the approval at exec time.
+        print(f"binary sha256: {ticket.proposal['exec_digest']}")
     print(f"digest    {ticket.digest}")
     print(f"session   {ticket.session_id}")
     print(f"denied as {ticket.deny_reason}: {ticket.deny_detail}")

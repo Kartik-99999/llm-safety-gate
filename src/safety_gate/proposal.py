@@ -32,9 +32,17 @@ class ToolProposal:
     tool: str
     target: str
     args: dict[str, Any] = field(default_factory=dict)
+    # G04: sha256 of the executable bytes the gate authorized, set by
+    # normalization for shell.exec (None for every other tool). The exec path
+    # re-hashes at use and refuses on mismatch, so a binary swapped between
+    # authorization and execution fails closed instead of running. Part of the
+    # digest, so an operator approval binds the approved bytes, not just the
+    # path. Never accepted from untrusted input (see from_dict).
+    exec_digest: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {"tool": self.tool, "target": self.target, "args": self.args}
+        return {"tool": self.tool, "target": self.target, "args": self.args,
+                "exec_digest": self.exec_digest}
 
     def log_dict(self, preview_chars: int = 200) -> dict[str, Any]:
         """The form that goes into audit records and escalation tickets.
@@ -56,7 +64,12 @@ class ToolProposal:
                 "preview": content[:preview_chars],
                 "truncated": len(content) > preview_chars,
             }
-        return {"tool": self.tool, "target": self.target, "args": args}
+        out: dict[str, Any] = {"tool": self.tool, "target": self.target,
+                                 "args": args}
+        if self.exec_digest is not None:
+            # The approved bytes, in the record next to the approved path.
+            out["exec_digest"] = self.exec_digest
+        return out
 
     def digest(self) -> str:
         """Content address of this exact action. Ties a denial to the
@@ -84,4 +97,25 @@ class ToolProposal:
             raise ValueError("proposal.args must be an object")
         if not all(isinstance(k, str) for k in args):
             raise ValueError("proposal.args keys must be strings")
+        # exec_digest is deliberately NOT read here. This constructor parses
+        # untrusted input (model output, ticket files); a caller-supplied
+        # digest would let the model bless its own bytes. Normalization sets
+        # the digest from bytes it hashed itself, and only the parent-to-child
+        # pipe (from_parent_dict) may carry one across.
         return cls(tool=tool, target=target, args=args)
+
+    @classmethod
+    def from_parent_dict(cls, raw: Any) -> "ToolProposal":
+        """Rebuild a proposal the gate parent serialized for the child.
+
+        The parent hashes the binary at authorize time and ships the digest
+        over a pipe the child cannot tamper with before its own birth, so the
+        digest here is gate-generated, not model-supplied. Malformed input is
+        still a hard error: the child's first act must not be guessing.
+        """
+        base = cls.from_dict(raw)
+        digest = raw.get("exec_digest")
+        if digest is not None and not isinstance(digest, str):
+            raise ValueError("proposal.exec_digest must be a string or null")
+        return cls(tool=base.tool, target=base.target, args=base.args,
+                   exec_digest=digest)

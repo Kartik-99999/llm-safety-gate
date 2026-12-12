@@ -351,3 +351,72 @@ spawn-layer pass.
   (macOS reads unconfined) CLOSED: `confines_reads = True` both
   backends, proven by `verify()` + unconditional independence test on
   both platforms.
+
+## G04 — Filesystem security: IN PROGRESS (implementation complete, CI pending)
+
+Three mechanisms, each probed before being encoded:
+
+1. fs open-time verification (`tools/fs.py::_verify_opened`, replaces
+   `_single_link`): one coherent `fstat` sample proving S_ISREG (no
+   fifo/dir/device) + nlink == 1, then an fd-path reverse lookup
+   (`/proc/self/fd` on Linux, `F_GETPATH` on macOS — call shape probed
+   directly: `fcntl.fcntl(fd, F_GETPATH, b"\x00"*1024)`, exists on
+   macOS CPython, no hardcode needed) proving the opened file still
+   lives at the authorized name. That closes the parent→symlink
+   window `O_NOFOLLOW` cannot see — the exact hole the old module
+   docstring declared out of scope. `O_NONBLOCK` on both opens so a
+   swapped-in fifo cannot hang the open; the S_ISREG leg then refuses
+   it. Case-folded comparison only as a darwin-only documented
+   fallback (case-insensitive APFS); anything unverifiable refuses.
+   Design note recorded: openat-component-wise traversal was
+   considered and rejected — identical escape-boundary coverage to
+   open+fdpath (a real-dir→real-dir swap is undetectable either way),
+   so the simpler primitive wins. Content-at-same-name swaps
+   (rename-onto, dir-swap-same-name) remain a STATED residual: µs
+   window, no escape from authorized names possible, same-UID active
+   racer required — the read-content-TOCTOU no tool defends without
+   freezing the fs.
+2. Executable substitution (`proposal.exec_digest` + normalize
+   `_hash_binary` + `tools/shell._verified_binary`): normalize pins
+   sha256 of the resolved binary bytes (opened O_NOFOLLOW |
+   O_NONBLOCK, S_ISREG-checked, bounded by BINARY_PIN_MAX_BYTES=64MiB
+   — hashing is model-triggered authorize-time work); the digest is
+   part of `digest()`, so one-shot grants bind approved BYTES and the
+   approve prompt prints `binary sha256:` for shell tickets. Exec
+   re-opens, re-hashes, and refuses on mismatch with a re-propose
+   message. On Linux the child executes `/proc/self/fd/N` (the hashed
+   fd itself, argv[0] kept as the real path for multi-call binaries) —
+   no name left to race; macOS re-executes the verified path and the
+   summary says `exec_method: verified-path`, stating the µs residual
+   (no fd-exec without giving up per-binary exec gating). Trust
+   split: `from_dict` DROPS any supplied digest (model must not bless
+   its own bytes); new `from_parent_dict` carries the gate-generated
+   digest over the parent→child pipe (runner line 29); `exec_`
+   refuses `exec_digest=None`, so only normalized proposals execute.
+3. Truncate-after-verify (found BY the new tests, not by review):
+   `fs.write` opened overwrite mode with O_TRUNC, so a swapped-in
+   victim file was WIPED before verification refused — the refusal
+   was honest about "pwned" never landing but silent about the
+   destruction. Open is now truncate-free; `ftruncate(fd, 0)` runs
+   only after `_verify_opened` passes.
+
+Tests: `tests/test_g04_fs_races.py` (13: parent→symlink redirect of
+read + write incl. victim-content preservation, fifo read + write via
+thread-completion non-hang proof, directory-as-file, hardlink-plant
+on write incl. secret preservation, digest pin value, pinning-limit
+refusal via 64MiB+1 sparse file, model-digest dropped, parent-pipe
+round-trip + type rejection, no-digest exec refusal with marker
+proof, substitution refusal with neither-bytes-ran proof,
+exec-report audit fields incl. platform exec_method);
+`test_cli.py` +1 (approve prompt shows the pinned sha256 for a shell
+ticket). All plant-then-use, zero timing dependence.
+
+- Local (new project venv `.venv`, py3.12, editable install —
+  previously local runs used a foreign venv without the package
+  installed, which starved the sandbox child of imports and skipped
+  245 tests; the venv restores the CI profile locally): `pytest -q`
+  exit 0, `396 passed, 24 skipped` (was 382/24: +13 G04, +1 CLI).
+  Intermediate failure note: first venv run went 12 red on
+  `os.lseek(fd, 0, SEEK_SET)` arity — my bug, fixed, then full green.
+  Baseline re-verified identical-profile on clean worktree before
+  claiming zero regressions.

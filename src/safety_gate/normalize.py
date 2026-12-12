@@ -14,13 +14,65 @@ a denial — never a pass-through of the raw value.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat as stat_mod
 from pathlib import Path
 from typing import Any
 
 from .proposal import ToolProposal
 
 PATH_TOOLS = frozenset({"fs.read", "fs.write"})
+
+# Largest binary the gate will pin a digest to. Hashing is authorize-time
+# work the model triggers per dispatch, so it must be bounded; anything
+# bigger is refused rather than hashed unboundedly. 64 MiB is far above any
+# legitimate allowlisted CLI tool.
+BINARY_PIN_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _hash_binary(path: Path) -> str:
+    """sha256 of the bytes at `path`, opened race-consciously.
+
+    O_NOFOLLOW (a swapped-in link fails closed), O_NONBLOCK (a swapped-in
+    fifo cannot hang authorization), S_ISREG on the fd (only regular files
+    are hashable bytes). Raises NormalizationError on anything else.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise NormalizationError(
+            f"target {path} cannot be opened for pinning: {exc}") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise NormalizationError(
+                f"target {path} cannot be stated for pinning: {exc}") from exc
+        if not stat_mod.S_ISREG(st.st_mode):
+            raise NormalizationError(
+                f"target {path} is not a regular file — refusing to pin")
+        h = hashlib.sha256()
+        remaining = BINARY_PIN_MAX_BYTES + 1
+        while remaining > 0:
+            try:
+                chunk = os.read(fd, min(65536, remaining))
+            except OSError as exc:
+                raise NormalizationError(
+                    f"target {path} cannot be read for pinning: {exc}") from exc
+            if not chunk:
+                break
+            h.update(chunk)
+            remaining -= len(chunk)
+        else:
+            # Loop ran out of budget before EOF: the file is bigger than the
+            # pinning limit. (EOF takes the `break` above and skips this.)
+            raise NormalizationError(
+                f"target {path} exceeds the {BINARY_PIN_MAX_BYTES}-byte "
+                "pinning limit — refusing an unbounded authorize-time hash")
+        return h.hexdigest()
+    finally:
+        os.close(fd)
 
 
 class NormalizationError(Exception):
@@ -144,4 +196,10 @@ def _normalize_shell(proposal: ToolProposal) -> ToolProposal:
     if cwd is not None:
         args["cwd"] = cwd
 
-    return ToolProposal(tool=proposal.tool, target=str(resolved), args=args)
+    # The bytes being authorized, pinned now and re-checked at exec. This is
+    # the check-time sample: a binary swapped between here and execution is
+    # caught by the exec-time re-hash, which fails closed on mismatch.
+    exec_digest = _hash_binary(resolved)
+
+    return ToolProposal(tool=proposal.tool, target=str(resolved), args=args,
+                        exec_digest=exec_digest)
