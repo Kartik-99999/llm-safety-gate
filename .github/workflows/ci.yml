@@ -4,20 +4,26 @@ on:
   push:
   pull_request:
 
+# Linux jobs run in a privileged container (see below), NOT on the bare
+# runner. Root cause, proven in G01 (run 48958519893, job 150582052926):
+# the GitHub-hosted runner user cannot perform mount-namespace operations
+# (`unshare -U -m true` -> "cannot change root filesystem propagation:
+# Permission denied"), so bubblewrap cannot run there at all. The gate then
+# correctly fails closed (231 sandbox tests skip, CLI proposes deny with
+# sandbox_unavailable) — the suite was red, not silently green.
+# A privileged container restores real user+mount namespaces, so the Linux
+# jobs exercise genuine bubblewrap confinement, as a non-root user (the
+# EACCES regression test skips as root; running the suite as root would
+# bypass it). Image digests get pinned in G10.
 jobs:
-  test:
+  test-macos:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.12"]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install bubblewrap (Linux sandbox backend)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y -q bubblewrap
 
       - uses: actions/setup-python@v5
         with:
@@ -25,21 +31,40 @@ jobs:
 
       - run: pip install -e '.[dev]'
 
-      # TEMPORARY-G01: diagnose why the bubblewrap backend fails on this
-      # runner. Removed once G01 lands a root-cause fix.
-      - name: Diagnose sandbox prerequisites (Linux)
-        if: runner.os == 'Linux'
+      # Classifier corpus tests skip without gated weights / Ollama; the
+      # offline suite (authorization, audit, sandbox, escalation) must pass.
+      # -rs prints every skip reason: silent mass-skips are how a red
+      # platform hides (G01), and every skip must be reported (G09).
+      - run: python -m pytest -q -rs
+
+  test-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.11"
+            image: python:3.11-bookworm
+          - python: "3.12"
+            image: python:3.12-bookworm
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: apt-get update -q && apt-get install -y -q bubblewrap git sudo
+
+      # TEMPORARY-G01: confirm namespaces + gate verify() work in here.
+      # Removed once G01 is green and the evidence is recorded.
+      - name: Diagnose sandbox prerequisites
         run: |
+          set +e
           uname -a
           bwrap --version
-          echo "--- userns knobs ---"
-          cat /proc/sys/kernel/unprivileged_userns_clone 2>&1 || true
-          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1 || true
-          cat /proc/sys/user/max_user_namespaces 2>&1 || true
-          echo "--- raw namespace probes ---"
           unshare -U -m true; echo "unshare -U -m exit=$?"
           bwrap --unshare-all -- true; echo "bwrap --unshare-all exit=$?"
-          echo "--- gate verify() with full error ---"
           python -c "
           from safety_gate.sandbox import detect_backend, SandboxUnavailable
           try:
@@ -51,8 +76,16 @@ jobs:
               print('verify FAILED:', exc)
           "
 
-      # Classifier corpus tests skip without gated weights / Ollama; the
-      # offline suite (authorization, audit, sandbox, escalation) must pass.
-      # -rs prints every skip reason: silent mass-skips are how a red
-      # platform hides (G01), and every skip must be reported (G09).
-      - run: python -m pytest -q -rs
+      - name: Create non-root test user
+        run: |
+          useradd -m tester
+          chown -R tester:tester "$GITHUB_WORKSPACE"
+
+      # Everything from here runs as the non-root user: the suite must
+      # prove confinement and permission enforcement as an unprivileged uid,
+      # the way a deployment runs.
+      - name: Install package
+        run: su tester -c "cd '$GITHUB_WORKSPACE' && python -m venv .venv && .venv/bin/pip install -q -e '.[dev]'"
+
+      - name: Run test suite
+        run: su tester -c "cd '$GITHUB_WORKSPACE' && .venv/bin/python -m pytest -q -rs"
