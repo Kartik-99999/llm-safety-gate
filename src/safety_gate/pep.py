@@ -46,6 +46,13 @@ from .decision import Decision, DenyReason, Effect, deny
 from .escalation import EscalationStore, Ticket
 from .interpreter.jailbreak import Signal, not_consulted
 from .interpreter.lanes import ALL_LANES
+from .isolation import (
+    IsolationError,
+    TrustedPaths,
+    check_oneshot_proposal,
+    ensure_private_dir,
+    oneshot_roots,
+)
 from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
@@ -177,8 +184,14 @@ class PolicyEnforcementPoint:
         executor: SandboxedExecutor | None = None,
         sandbox_error: str | None = None,
         revocations: RevocationList | None = None,
+        *,
+        trusted: TrustedPaths,
     ):
         self.policy = policy
+        # Required keyword, no default: dispatch refuses one-shots against
+        # these paths, and a default of None would silently skip that check
+        # for every hand-built PEP. from_paths always knows all three paths.
+        self._trusted = trusted
         # Public key only. This process cannot mint a grant for itself even if
         # it is fully compromised — the private key lives with the operator CLI.
         self.public_key = public_key
@@ -207,6 +220,16 @@ class PolicyEnforcementPoint:
         state_dir: str | Path,
     ) -> "PolicyEnforcementPoint":
         state = Path(state_dir)
+        # The state dir holds every filename an `ls` would leak (ticket ids,
+        # grant ids). Created 0700 at init; repaired here on every start in
+        # case it was loosened since — best-effort, since the 0600 file modes
+        # are the enforcement and a chmod failure must not brick the gate.
+        # Note what is NOT caught below: IsolationError (unsafe overlap)
+        # propagates — a deployment whose policy covers trusted state must not
+        # start, not even in deny-everything mode, because the message would
+        # misattribute a deployment bug to the sandbox.
+        ensure_private_dir(state)
+        trusted = TrustedPaths(key_dir, state, policy_path)
         policy = load_policy(policy_path)
 
         # Built and *verified* here. A sandbox that cannot prove it confines is
@@ -214,7 +237,9 @@ class PolicyEnforcementPoint:
         executor: SandboxedExecutor | None = None
         sandbox_error: str | None = None
         try:
-            executor = SandboxedExecutor(Sandbox.for_policy(policy))
+            executor = SandboxedExecutor(
+                Sandbox.for_policy(policy, trusted=trusted)
+            )
         except SandboxUnavailable as exc:
             sandbox_error = str(exc)
 
@@ -227,6 +252,7 @@ class PolicyEnforcementPoint:
             executor=executor,
             sandbox_error=sandbox_error,
             revocations=RevocationList(state / "revoked-grants"),
+            trusted=trusted,
         )
 
     # ---------------------------------------------------------------- dispatch
@@ -385,6 +411,25 @@ class PolicyEnforcementPoint:
                 raw=raw_proposal,
                 signals=resolved,
             )
+
+        # 6b. A one-shot grant names paths outside the policy roots, and
+        # `escalations approve` already refuses trusted-covering ones — but a
+        # grant minted out-of-band (API misuse, stolen operator moment) must
+        # not slip past the CLI check. Refused here, before the grant is spent
+        # and before any allow is recorded, as NOT_ESCALATABLE: no human
+        # approval can reach trusted state, so no fresh ticket is opened for
+        # it either.
+        if grant.is_oneshot:
+            try:
+                check_oneshot_proposal(self._trusted, proposal)
+            except IsolationError as exc:
+                return self._refuse(
+                    deny(DenyReason.NOT_ESCALATABLE, str(exc)),
+                    session_id=grant.session_id,
+                    proposal=proposal,
+                    raw=raw_proposal,
+                    signals=resolved,
+                )
 
         # 7. A one-shot grant is claimed here, immediately before the action and
         #    after the decision — so a mismatched digest does not burn it, and
@@ -591,43 +636,16 @@ class PolicyEnforcementPoint:
         action that mysteriously fails inside the child is the failure mode
         being avoided. The extension still covers only the named dirs, and
         network/signal/process confinement is unchanged.
+
+        The root derivation lives in `isolation.oneshot_roots`, shared with
+        the approve-time and dispatch-time refusals so the three can never
+        disagree about what a grant would bind. `with_extra_roots` re-checks
+        the overlap guard as the last resort.
         """
         assert self._executor is not None  # checked before _permit is reached
-        writable: list[Path] = []
-        readable: list[Path] = []
-
-        def _existing_dir(candidate: Path) -> Path | None:
-            return candidate if candidate.is_dir() else None
-
-        if proposal.tool == "fs.read":
-            parent = _existing_dir(Path(proposal.target).parent)
-            if parent is not None:
-                readable.append(parent)
-        elif proposal.tool == "fs.write":
-            parent = _existing_dir(Path(proposal.target).parent)
-            if parent is not None:
-                writable.append(parent)
-        elif proposal.tool == "shell.exec":
-            # The approved binary itself: inside a mount namespace a binary
-            # that was never bound does not exist. Policy-listed binaries
-            # are already in the spec; this covers one-shots naming anything
-            # else the operator approved. Read-only: execution needs +x, not
-            # +w, and the target was normalized (resolved) before approval.
-            binary = Path(proposal.target)
-            if binary.is_file():
-                readable.append(binary)
-            cwd = proposal.args.get("cwd")
-            if isinstance(cwd, str):
-                parent = _existing_dir(Path(cwd))
-                if parent is not None:
-                    writable.append(parent)
-            for operand in proposal.args.get("argv", [])[1:]:
-                if isinstance(operand, str) and operand.startswith("/"):
-                    parent = _existing_dir(Path(operand).parent)
-                    if parent is not None:
-                        writable.append(parent)
+        writable, readable = oneshot_roots(proposal)
         return self._executor.sandbox.with_extra_roots(
-            writable=tuple(writable), readable=tuple(readable)
+            writable=writable, readable=readable
         )
 
     def _record_outcome(self, body: dict[str, Any]) -> bool:

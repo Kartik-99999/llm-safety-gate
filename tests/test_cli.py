@@ -34,13 +34,20 @@ def gate_home(tmp_path, monkeypatch):
     rc = main(["--home", str(home), "--policy", str(policy),
                "init", "--workspace", str(workspace)])
     assert rc == 0
+    # A directory no rule mentions — and, since G02, one whose parent does not
+    # contain the gate home either. One-shot approval binds the target's
+    # parent dir, so pointing `outside` at tmp_path itself would bind the keys
+    # and state along with the approved file, which the overlap guard rightly
+    # refuses. No test here asserts anything about that path's location.
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
     return {
         "argv": ["--home", str(home), "--policy", str(policy)],
         "home": home,
         "state": home / "state",
         "workspace": workspace.resolve(),
         "policy": policy,
-        "outside": tmp_path,
+        "outside": outside,
     }
 
 

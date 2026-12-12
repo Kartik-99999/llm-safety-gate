@@ -24,6 +24,14 @@ from .audit import (
     verify_checkpoint,
 )
 from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
+from .isolation import (
+    IsolationError,
+    TrustedPaths,
+    check_oneshot_proposal,
+    check_policy_roots,
+    check_workspace_layout,
+    ensure_private_dir,
+)
 from .keys import ensure_keypair, load_private_key, load_public_key
 from .policy import PolicyError, TargetMatcher, load_policy
 from .tokens import (
@@ -93,8 +101,24 @@ def cmd_init(args: argparse.Namespace) -> int:
     home = Path(args.home).resolve()
     key_dir, state_dir, policy_path = _paths(args)
     workspace = Path(args.workspace).resolve()
+
+    # Fail fast, before writing anything: a workspace overlapping trusted
+    # state would become policy roots overlapping trusted state on first
+    # start (the template grants the workspace verbatim). Say so now, with
+    # the paths named, instead of writing a deployment that refuses to start.
+    try:
+        check_workspace_layout(
+            keys_dir=key_dir,
+            state_dir=state_dir,
+            policy_file=policy_path,
+            workspace=workspace,
+        )
+    except IsolationError as exc:
+        print(f"refusing to init: {exc}", file=sys.stderr)
+        return 1
+
     workspace.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(state_dir)
 
     priv, pub = ensure_keypair(key_dir)
 
@@ -109,6 +133,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         policy = load_policy(policy_path)
     except PolicyError as exc:
         print(f"policy does not load: {exc}", file=sys.stderr)
+        return 1
+
+    # The policy on disk — template or pre-existing — must not cover trusted
+    # state either. from_paths would refuse at first start anyway; checking
+    # here fails fast while the operator is still looking at init's output.
+    try:
+        check_policy_roots(TrustedPaths(key_dir, state_dir, policy_path), policy)
+    except IsolationError as exc:
+        print(f"policy covers trusted state: {exc}", file=sys.stderr)
         return 1
 
     AuditLog(state_dir / "audit.log")
@@ -346,6 +379,19 @@ def cmd_escalations(args: argparse.Namespace) -> int:
     floor = escalation_floor(ToolProposal.from_dict(ticket.proposal))
     if floor is not None:
         print(f"cannot approve {ticket.ticket_id}: {floor.detail}", file=sys.stderr)
+        return 2
+
+    # ...and no approval can route trusted state through untrusted execution.
+    # Checked before printing the prompt, so the operator is told no instead
+    # of performing an approval ceremony that mints nothing usable — dispatch
+    # would refuse the grant anyway (NOT_ESCALATABLE, unspent).
+    try:
+        check_oneshot_proposal(
+            TrustedPaths(key_dir, state_dir, policy_path),
+            ToolProposal.from_dict(ticket.proposal),
+        )
+    except IsolationError as exc:
+        print(f"cannot approve {ticket.ticket_id}: {exc}", file=sys.stderr)
         return 2
 
     # Show the operator the exact, normalized action — not a paraphrase of it.
@@ -646,6 +692,12 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except PolicyError as exc:
         print(f"policy error: {exc}", file=sys.stderr)
+        return 2
+    except IsolationError as exc:
+        # An unsafe deployment (policy covering trusted state): fail closed
+        # with the paths named, not a traceback. Exit 2 like PolicyError —
+        # the operator must fix the layout, not retry.
+        print(f"isolation error: {exc}", file=sys.stderr)
         return 2
     except GrantError as exc:
         # Asking for more than the policy ceiling permits is an ordinary

@@ -151,3 +151,81 @@ Root causes found (each reproduced in CI, fixed, re-run):
   the proven history instead of the original (wrong) conclusion.
 - G08 follow-up recorded: `verify()` net/enumerate probes are vacuous on
   Linux (exception → "blocked"); must be strengthened, not relied upon.
+
+## G02 — Control-plane isolation (implemented; CI confirmation pending)
+
+New module `src/safety_gate/isolation.py` (~340 lines): `TrustedPaths`
+(keys/state/policy, resolved once), `IsolationError`, `check_roots`
+(bidirectional overlap; keys/state excluded from every root kind,
+policy file excluded from writable roots — parent-dir rename covered by
+the same condition, no second branch), `check_policy_roots`,
+`check_workspace_layout`, `oneshot_roots` (single derivation shared by
+approve/dispatch/execution), `check_oneshot_proposal`,
+`ensure_private_dir` (best-effort 0700 repair), `verify_private_key`
+(refuse group/other-readable; rotate guidance, never silent chmod).
+
+Enforcement points, each fail-closed:
+- `Sandbox.for_policy` (now requires `trusted:`): checks the WHOLE spec
+  incl. runtime entries *before* backend detection (deterministic without
+  a backend — pinned by
+  `test_for_policy_refuses_before_backend_detection`, which breaks
+  `detect_backend` and still expects `IsolationError`); populates
+  `spec.denied` from `trusted.sealed`. Closes the G01 flat-layout note
+  (home under sys.prefix/editable src would ro-bind its own keys).
+- `Sandbox.with_extra_roots`: re-checks extras (last resort), preserves
+  `denied` (a widening must never narrow denies).
+- Dispatch step 6b (new, pre-spend): one-shot grants touching trusted
+  state refused as NOT_ESCALATABLE (no fresh ticket, grant unspent —
+  proven by double-dispatch test asserting the second refusal is still
+  NOT_ESCALATABLE, not GRANT_SPENT).
+- `escalations approve`: refuses pre-prompt (rc 2, `cannot approve`).
+- `gate init`: workspace-layout check before any mkdir (rc 1, nothing
+  written) + policy-roots check after load (fail fast; from_paths
+  re-checks at every start since the file can change — init-only would
+  be TOCTOU).
+- `load_private_key`: mode `& 0o077` refuses at every load (creation
+  modes without load checks are a comment, not a control).
+- `load_policy`: group/other-writable refuses (PolicyError, exit 2).
+  Ownership deliberately NOT checked: root-owned read-only policy is a
+  legitimate hardened setup. Same reasoning: no euid-owner checks on
+  keys (mode check + OSError wrap subsume the attacks).
+- `from_paths`: repairs state dir to 0700 every start (filenames leak
+  ticket/grant ids); `IsolationError` propagates (an unsafe deployment
+  must not start even in deny-all mode — that would misattribute a
+  deployment bug to the sandbox). `main()` renders it exit 2.
+
+macOS trusted-state read isolation (proves the "cannot access" half
+where reads are otherwise unconfined): `SandboxSpec.denied` becomes
+`(deny file-read* (subpath ...))` rules under the broad allow.
+Viability proven empirically BEFORE coding: direct `sandbox-exec`
+probes — unresolved deny path matches nothing (exit 0, leaked:
+symlinked /tmp), resolved path denies (EPERM, exit 1) while sibling
+reads pass. `verify()` gains a `denied_read` probe asserting `blocked`
+on BOTH backends (absence on bwrap, deny rule on mac). General macOS
+read confinement stays honestly `confines_reads = False` → G03.
+
+Honesty boundary (module docstring states it): same-uid DAC + sandbox
+is what is achieved; genuine privilege isolation (uid-separated signing
+broker) is a documented non-goal for the CLI architecture, NOT claimed.
+Policy reads permitted both platforms (ceiling is not secret; integrity
+only) — uniform deny was considered and rejected (would break
+policy-in-workspace deployments for no gain, and diverge by platform).
+
+Tests: `tests/test_isolation.py`, 37 tests — 30 pure/deterministic (no
+backend needed: 10-case overlap matrix incl. prefix-sibling,
+guard-before-detect with broken `detect_backend`, runtime-entries via
+monkeypatched binds, 4 one-shot derivations, 5 init layouts incl.
+nothing-written, 7 perm/state checks incl. from_paths repair,
+AST import-closure for child side with canaries + direct-name check
+for agent.py), 7 sandboxed (denied plumbing, 2 extra-roots incl.
+deny-preservation, forced-allow key-read fails with no key bytes,
+forced audit-log write fails with chain still verifying, one-shot
+dispatch refused unspent, CLI approve refused). 6 pre-existing tests
+needed layout fixes (fixture `outside`
+tmp root → subdir; shell operand dir → file): each bound trusted state
+through parent-dir derivation — the exact vulnerability shape the guard
+removes. Zero assertion changes; all 6 still assert their original
+claims.
+
+- Local: `pytest -q` exit 0, `368 passed, 24 skipped` (was 331/24).
+- Linux/macOS CI: pending (this commit).

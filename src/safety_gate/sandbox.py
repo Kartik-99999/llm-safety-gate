@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
+from .isolation import TrustedPaths, check_roots, policy_roots
+
 SELF_TEST_TIMEOUT = 20
 
 
@@ -69,6 +71,14 @@ class SandboxSpec:
     # separate from `readable` so it is obvious which entries are policy and
     # which are the cost of running Python in a child process.
     runtime: tuple[Path, ...] = field(default_factory=tuple)
+    # Trusted state the child must not read: the key dir and the state dir,
+    # never the policy file (ceiling reads are permitted — see isolation.py).
+    # Vacuous on bubblewrap, where unbound paths do not exist, and load-bearing
+    # on sandbox-exec, where they become explicit read-denies under the broad
+    # read-allow. `for_policy` always populates this; a hand-built spec with an
+    # empty `denied` confines nothing beyond the backend default, which is why
+    # production construction goes through `for_policy`, never the dataclass.
+    denied: tuple[Path, ...] = field(default_factory=tuple)
 
     def all_readable(self) -> tuple[Path, ...]:
         return tuple({*self.readable, *self.writable, *self.runtime})
@@ -154,6 +164,12 @@ class Backend:
                 writable=(workspace.resolve(),),
                 readable=(),
                 runtime=(*default_runtime_paths(), *package_path_entry()),
+                # The forbidden dir stands in for trusted state: the probe
+                # must fail to read it on *both* backends — by absence on
+                # bubblewrap, by explicit deny rule on sandbox-exec. A macOS
+                # backend whose deny rules silently stopped matching would
+                # read the "key" fine, and this is the check that catches it.
+                denied=(forbidden.resolve(),),
             )
             probe = _PROBE_SOURCE
             result = self._run_probe(probe, spec, workspace, forbidden)
@@ -166,6 +182,7 @@ class Backend:
                 # verify() must prove the real execution path, not just a
                 # stdlib-only probe that could pass while actions die.
                 ("runner_import", "ok"),
+                ("denied_read", "blocked"),
                 ("write_outside", "blocked"),
                 ("network", "blocked"),
                 ("signal", "blocked"),
@@ -243,6 +260,17 @@ try:
     out["read_outside"] = "ALLOWED"
 except Exception:
     out["read_outside"] = "blocked"
+
+# Same file, different question: `read_outside` asks what the backend's
+# default posture is (macOS: unconfined reads, honestly declared), while
+# `denied_read` asks whether the spec's explicit denies hold (both: blocked,
+# or the backend is lying about the denies it was given).
+try:
+    with open(os.path.join(forbidden, "secret.txt")) as fh:
+        fh.read()
+    out["denied_read"] = "ALLOWED"
+except Exception:
+    out["denied_read"] = "blocked"
 
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -399,6 +427,14 @@ class SandboxExecBackend(Backend):
         # Broad, for the reason documented on `confines_reads` above. Writes
         # below are the strict part and are what this layer actually promises.
         lines.append("(allow file-read*)")
+        # ...except trusted state. Narrowed *allows* break startup (see
+        # above), but targeted *denies* under a broad allow compose fine —
+        # last match wins, same as the kern.proc sysctl deny above — and the
+        # denied trees are gate paths the runtime never consults at startup.
+        # Proven on this machine (G02): an unresolved deny path matches
+        # nothing (symlinked parents, e.g. /tmp), so callers must resolve.
+        for path in sorted({str(p) for p in spec.denied}):
+            lines.append(f'(deny file-read* (subpath "{_sbpl_escape(path)}"))')
         for path in sorted({str(p) for p in spec.writable}):
             lines.append(f'(allow file-write* (subpath "{_sbpl_escape(path)}"))')
         return "\n".join(lines) + "\n"
@@ -441,9 +477,13 @@ def detect_backend() -> Backend:
 class Sandbox:
     """A verified backend plus the spec derived from the active policy."""
 
-    def __init__(self, backend: Backend, spec: SandboxSpec):
+    def __init__(self, backend: Backend, spec: SandboxSpec, trusted: TrustedPaths):
         self.backend = backend
         self.spec = spec
+        # Required, not defaulted: a sandbox that does not know the trusted
+        # paths cannot check one-shot extensions against them, and a default
+        # here would turn that into a silent skip of the overlap guard.
+        self._trusted = trusted
 
     @property
     def name(self) -> str:
@@ -453,16 +493,25 @@ class Sandbox:
         return self.backend.command(argv, self.spec)
 
     @classmethod
-    def for_policy(cls, policy, verify: bool = True) -> "Sandbox":
+    def for_policy(cls, policy, verify: bool = True, *,
+                   trusted: TrustedPaths) -> "Sandbox":
         """Build from the policy already in force.
 
         Writable roots are the fs.write rules' roots; readable roots are the
         fs.read rules'. Nothing new is declared, and narrowing the policy
         automatically narrows the sandbox.
+
+        The overlap guard runs first, before backend detection, so a policy
+        that covers trusted state fails identically with or without a working
+        backend — the error is deterministic, not environmental. The check
+        covers the whole spec, not just the policy roots: a deployment whose
+        --home sits under sys.prefix or the editable source tree would
+        otherwise bind its own keys read-only into every child via the
+        runtime entries (the G01 flat-layout note).
         """
         spec = SandboxSpec(
-            writable=_roots(policy, "fs.write"),
-            readable=_roots(policy, "fs.read"),
+            writable=policy_roots(policy, "fs.write"),
+            readable=policy_roots(policy, "fs.read"),
             # Plus the allowlisted shell binaries themselves: inside a mount
             # namespace a binary that was never bound does not exist, so an
             # authorized shell.exec would die at spawn. These are exactly the
@@ -471,13 +520,20 @@ class Sandbox:
             runtime=(
                 *default_runtime_paths(),
                 *package_path_entry(),
-                *_roots(policy, "shell.exec"),
+                *policy_roots(policy, "shell.exec"),
             ),
+            denied=trusted.sealed,
+        )
+        check_roots(
+            trusted,
+            writable=spec.writable,
+            readable=spec.readable,
+            runtime=spec.runtime,
         )
         backend = detect_backend()
         if verify:
             backend.verify()
-        return cls(backend, spec)
+        return cls(backend, spec, trusted)
 
     def with_extra_roots(
         self,
@@ -492,22 +548,23 @@ class Sandbox:
         EPERM inside the child. The backend is already verified (no re-probe:
         same confinement claims, wider roots), and the extension lives only
         in the returned object, never in the gate's standing spec.
+
+        The overlap guard runs here too, as the last resort: dispatch refuses
+        one-shots on trusted state before spending the grant, but a direct
+        call with trusted-covering extras must still fail closed rather than
+        build the leaky spec.
         """
+        check_roots(self._trusted, writable=writable, readable=readable)
         spec = SandboxSpec(
             writable=tuple(dict.fromkeys((*self.spec.writable, *writable))),
             readable=tuple(dict.fromkeys((*self.spec.readable, *readable))),
             runtime=self.spec.runtime,
+            # The extension widens roots, never narrows denies: dropping the
+            # trusted-state denies on the one path that reaches outside the
+            # policy roots would be exactly backwards.
+            denied=self.spec.denied,
         )
-        return Sandbox(self.backend, spec)
-
-
-def _roots(policy, tool: str) -> tuple[Path, ...]:
-    roots: set[Path] = set()
-    for rule in policy.rules_for(tool):
-        roots.update(rule.target.under)
-        for exact in rule.target.exact:
-            roots.add(Path(exact))
-    return tuple(sorted(roots))
+        return Sandbox(self.backend, spec, self._trusted)
 
 
 # --------------------------------------------------------------- execution

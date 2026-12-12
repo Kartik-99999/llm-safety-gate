@@ -9,6 +9,7 @@ import pytest
 
 from safety_gate.audit import AuditLog
 from safety_gate.escalation import EscalationStore
+from safety_gate.isolation import TrustedPaths
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.pep import PolicyEnforcementPoint
 from safety_gate.policy import Policy, TargetMatcher, load_policy
@@ -114,6 +115,8 @@ class Harness:
     workspace: Path
     outside: Path
     state: Path
+    key_dir: Path
+    policy_path: Path
 
     def submit(self, proposal: Any, token: str, context: str = "text", **kw: Any):
         """Go through the Watcher, the way the live path does."""
@@ -142,24 +145,32 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
     escalations = EscalationStore(state / "escalations")
     spend = SpendLedger(state / "spent-grants")
 
+    from safety_gate.isolation import policy_roots
     from safety_gate.sandbox import (
         SandboxSpec,
-        _roots,
         default_runtime_paths,
         package_path_entry,
     )
 
+    # The harness mirrors from_paths exactly: same trusted set, same denies.
+    # Every sandboxed test action therefore runs under the production
+    # isolation posture (including the macOS trusted-state read-denies),
+    # which is what makes the suite a regression net for G02 rather than a
+    # parallel arrangement that merely resembles it.
+    trusted = TrustedPaths(key_dir, state, policy_path)
     sandbox = Sandbox(
         sandbox_backend,
         SandboxSpec(
-            writable=_roots(policy, "fs.write"),
-            readable=_roots(policy, "fs.read"),
+            writable=policy_roots(policy, "fs.write"),
+            readable=policy_roots(policy, "fs.read"),
             runtime=(
                 *default_runtime_paths(),
                 *package_path_entry(),
-                *_roots(policy, "shell.exec"),
+                *policy_roots(policy, "shell.exec"),
             ),
+            denied=trusted.sealed,
         ),
+        trusted,
     )
     gate = PolicyEnforcementPoint(
         policy=policy,
@@ -171,6 +182,7 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
         spend_ledger=spend,
         escalations=escalations,
         revocations=RevocationList(state / "revoked-grants"),
+        trusted=trusted,
     )
     return Harness(
         gate=gate,
@@ -187,4 +199,6 @@ def harness(tmp_path: Path, policy_path: Path, workspace: Path, outside: Path,
         workspace=workspace,
         outside=outside,
         state=state,
+        key_dir=key_dir,
+        policy_path=policy_path,
     )

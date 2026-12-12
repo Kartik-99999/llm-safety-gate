@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -299,6 +300,22 @@ def load_policy(path: str | Path) -> Policy:
     """Parse and validate. Any problem is fatal — the gate does not start on a
     policy it only partly understands."""
     path = Path(path)
+    # Integrity before parsing: the ceiling must not be writable by anyone but
+    # its owner, or any local user can escalate every agent on the box. Checked
+    # at every load (init writes 0644 via umask; a later chmod is refused).
+    # Ownership beyond that is deliberately NOT checked: a root-owned
+    # read-only policy is a legitimate hardened setup, and refusing it would
+    # push operators toward policies the gate uid can rewrite.
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError as exc:
+        raise PolicyError(f"policy file not found: {path}") from exc
+    if mode & 0o022:
+        raise PolicyError(
+            f"policy file {path} is group/other-writable (mode {mode:04o}): "
+            "any local user could rewrite the ceiling. chmod it to 0644 or "
+            "tighter and re-run."
+        )
     try:
         raw = yaml.safe_load(path.read_text())
     except FileNotFoundError as exc:

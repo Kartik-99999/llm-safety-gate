@@ -15,6 +15,8 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from .isolation import IsolationError, verify_private_key
+
 PRIVATE_KEY_NAME = "session_broker_ed25519.pem"
 PUBLIC_KEY_NAME = "session_broker_ed25519.pub"
 
@@ -52,7 +54,16 @@ def ensure_keypair(key_dir: Path) -> tuple[Path, Path]:
 
 def load_private_key(key_dir: Path):
     priv_path = Path(key_dir) / PRIVATE_KEY_NAME
-    return serialization.load_pem_private_key(priv_path.read_bytes(), password=None)
+    # Verified at every load, not just set at creation: a key loosened after
+    # init (restored backup, stray chmod — any cause) must refuse, because
+    # its bytes may already be copied. See `verify_private_key`.
+    verify_private_key(priv_path)
+    try:
+        return serialization.load_pem_private_key(priv_path.read_bytes(), password=None)
+    except OSError as exc:
+        raise IsolationError(
+            f"cannot read the signing key {priv_path}: {exc}"
+        ) from exc
 
 
 def load_public_key(key_dir: Path):
