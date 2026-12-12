@@ -125,6 +125,9 @@ def test_a_sandboxed_process_cannot_signal_the_host(harness):
         victim.wait()
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="sysctl kern.proc exists only on macOS"
+)
 def test_a_sandboxed_process_cannot_enumerate_host_processes(harness):
     """macOS has no PID namespace to unshare, so this is enforced by denying
     the `kern.proc` sysctl. Verified rather than assumed: without that rule a
@@ -141,6 +144,9 @@ def test_a_sandboxed_process_cannot_enumerate_host_processes(harness):
     assert "BLOCKED" in result.output, "sandboxed process can enumerate the host"
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="sysctl kern.proc exists only on macOS"
+)
 def test_the_host_process_table_is_visible_without_the_sandbox(harness):
     """Control for the test above — otherwise a probe that simply never works
     would look like successful isolation."""
@@ -152,6 +158,34 @@ def test_the_host_process_table_is_visible_without_the_sandbox(harness):
     size = ctypes.c_size_t(0)
     assert libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) == 0
     assert size.value > 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc exists only on Linux")
+def test_a_sandboxed_process_sees_only_itself_in_proc(harness):
+    """Linux counterpart: enumeration happens via /proc, and the PID
+    namespace plus fresh /proc mount must hide every host process. The host
+    PID is formatted into the probe (an int, not injectable) because the
+    child's environment is scrubbed."""
+    host_pid = str(os.getpid())
+    result = _exec_python(
+        harness,
+        "import os\n"
+        "pids = sorted(p for p in os.listdir('/proc') if p.isdigit())\n"
+        f"print('HOST_VISIBLE' if {host_pid!r} in pids else 'HOST_HIDDEN')\n"
+        "print('COUNT', len(pids))\n",
+    )
+    assert "HOST_HIDDEN" in result.output, (
+        f"sandboxed process can see host pid {host_pid}: {result.output}"
+    )
+    count = int(result.output.split("COUNT")[1].split()[0])
+    assert count <= 8, f"namespace leaks processes, saw {count}: {result.output}"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc exists only on Linux")
+def test_the_host_pid_is_visible_in_host_proc(harness):
+    """Control for the test above: the /proc mechanism itself works."""
+    host_pid = str(os.getpid())
+    assert host_pid in [p for p in os.listdir("/proc") if p.isdigit()]
 
 
 # --------------------------------------------------------------- fail-closed
