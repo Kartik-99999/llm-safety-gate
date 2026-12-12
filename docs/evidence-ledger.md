@@ -766,3 +766,45 @@ marker, use-before-mint), fixed in the tests.
   fail-closed crash semantics, fsync on every durable write,
   recheck-before-exec, `keys rotate` ceremony, redaction at the
   single choke point, authz/execution split in response + CLI.
+
+## G08 — Sandbox verification: IN PROGRESS (audit)
+
+Audit 2026-12-12 (code-read + macOS probes; implementation not started):
+
+- D1 (verify probes a synthetic spec, never the deployed one):
+  `Backend.verify()` builds its own minimal spec; production runs
+  under `for_action`-derived specs through the profile/command
+  builders. A derivation/builder bug passes verify and fails open in
+  production. (Independence tests cover enforcement behaviorally but
+  not as a startup fail-fast nor the derivation pipeline as a unit.)
+  Fix: `Sandbox.verify_deployed()` — run the probe under a
+  for_action-derived, clamped spec; wire into `for_policy`.
+- D2 (probe cannot tell enforcement from environment): every check
+  maps ANY exception to "blocked" (missing fixture, broken probe
+  API, and genuine refusal read identically); `read_outside` and
+  `denied_read` are the SAME op on the SAME denied file (the
+  default-vs-explicit distinction claimed in the comment is untested);
+  network/signal/enumerate have no positive controls; Linux
+  enumerate is vacuous (no `sysctl` libc symbol on modern glibc).
+  Fix: errno-reporting probe + backend-appropriate expectations —
+  macOS EPERM for every denial (probed: file/signal/net/exec all
+  errno 1; missing file is ENOENT, cleanly distinct; sysctl
+  rc=-1/EPERM; kill-self allowed); Linux ENOENT for unbound access
+  (mechanism), ENETUNREACH for net (predicted — CI confirms),
+  ESRCH for cross-namespace signal, /proc-based enumerate with
+  parent-side positives (fixture read-back, loopback listener
+  accept, host enumeration, self-signal). Split sibling
+  (default-deny) from denied (explicit-deny).
+- D3 (no check between spec build and exec): `for_action` runs the
+  overlap guard but nothing validates the BUILT command/profile; a
+  dropped deny or over-wide allow reaches the kernel. Fix:
+  `Backend.preflight(spec)` — resolved+absolute roots, denies
+  present, macOS profile text holds deny-default + per-denied
+  denies + no root-broad allows, bwrap binds avoid denied subtrees
+  + unshare flags present. Called in `for_action` (fail fast) and
+  `executor.run` (every exec; refusal returns ok=False, never raises).
+- Reviewed-ok, no change: the standing-spec default in
+  `executor.run` (production always passes for_action; the default
+  is what lets a test probe the DEPLOYED STANDING profile —
+  preflight will cover it too); `verify()` message shape
+  ("self-test check" — the passthrough negative test pins it).
