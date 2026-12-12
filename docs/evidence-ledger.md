@@ -474,7 +474,7 @@ Audit of `_check_shell_operands` (`pdp.py:234-299`) + `_effective_limits`
   unknown binary/flag → deny. One-shot path reuses the same
   validator (escalation must not bypass semantics).
 
-## G05 — Semantic tool authorization: IN PROGRESS (implementation complete, CI pending)
+## G05 — Semantic tool authorization: VERIFIED
 
 A1 proven first: 4 tests written against the old heuristic failed with
 the gate ALLOWING `--data=/outside/secret` (unknown long),
@@ -554,3 +554,13 @@ refused at approve); `test_escalation.py` +1 assertion
 
 - Local: `pytest -q` exit 0, `429 passed, 24 skipped` (was 396/24:
   +32 G05, +1 CLI). Skips unchanged (22 model + 2 platform).
+- Run 48977706658 (commit 8899092): 4/4 SUCCESS, every job `429
+  passed, 24 skipped` — first green exercise of the grammar on both
+  platforms and both Pythons (BSD vs GNU flag intersection included).
+  Zero new skips, zero weakened assertions; three tests re-anchored
+  with verdicts preserved (metachar +cwd, bare-names rename, two
+  relative-no-cwd reason refinements). G05 complete: heuristic
+  operand checks replaced by typed grammars, complete argv validated
+  (no unchecked tails), kind-typed scope, winner-loop limits with
+  truthful attribution and obligations, bind derivation unified with
+  the grammar, one-shot grammar backstop, default-deny throughout.
