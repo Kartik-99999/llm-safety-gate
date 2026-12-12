@@ -306,7 +306,7 @@ def test_profile_emits_metadata_for_ancestors(tmp_path: Path):
 def test_link_forms_follow_chains_and_stop_on_loops(tmp_path: Path):
     import os
 
-    from safety_gate.sandbox import _mac_link_forms
+    from safety_gate.sandbox import _link_forms
 
     real = tmp_path / "real"
     real.write_text("x\n")
@@ -314,7 +314,7 @@ def test_link_forms_follow_chains_and_stop_on_loops(tmp_path: Path):
     outer = tmp_path / "outer"
     os.symlink(real, mid)
     os.symlink(mid, outer)
-    forms = _mac_link_forms(outer)
+    forms = _link_forms(outer)
     # Parent-resolved forms of each link, outermost first.
     assert forms[0] == outer.resolve().parent / "outer"
     assert forms[1] == outer.resolve().parent / "mid"
@@ -324,7 +324,7 @@ def test_link_forms_follow_chains_and_stop_on_loops(tmp_path: Path):
     b = tmp_path / "b"
     os.symlink(b, a)
     os.symlink(a, b)
-    assert len(_mac_link_forms(a)) <= 8  # terminates, capped
+    assert len(_link_forms(a)) == 2  # terminates: seen-set, not luck
 
 
 def test_shell_operand_through_a_symlinked_dir_works(harness):

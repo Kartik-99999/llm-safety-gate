@@ -314,10 +314,14 @@ Implementation (`sandbox.py` + `isolation.py` + `pep.py`):
   `/private/var/...`, never traverse the deliberately unallowlisted
   `/var` link). Shell operands name RAW paths (normalize rewrites only
   target/cwd), so `for_action` collects their symlink files into
-  `spec.links` → readlink literals: `/tmp/x`-style operands keep
-  working without allowlisting /tmp (a link literal reveals one target
-  string; the target still needs its own allow). G05 owns operand
-  semantics; this preserves the status quo, nothing more.
+  `spec.links` (macOS: readlink literals) AND binds each link's parent
+  into readable (bwrap: an unmounted link does not resolve — Linux CI
+  run 48972724175 failed `test_shell_operand_through_a_symlinked_dir`
+  on exactly this while macOS passed, a genuine cross-platform model
+  gap, fixed at root cause). A link literal reveals one target string;
+  the target still needs its own allow; link parents join BEFORE the
+  clamp so out-of-grant links fail closed. G05 owns operand semantics;
+  this preserves the status quo, nothing more.
 
 Tests: `tests/test_confinement.py` (11: shadow hijack, 4 split-grant
 discriminators incl. positive control + clamp edge, 5 pure profile-shape

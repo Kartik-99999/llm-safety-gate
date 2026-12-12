@@ -505,7 +505,7 @@ def _sbpl_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _mac_link_forms(path: Path) -> list[Path]:
+def _link_forms(path: Path) -> list[Path]:
     """Every symlink the kernel traverses to reach `path`, in parent-resolved
     form: each ancestor component that is itself a link (e.g. `/tmp` in
     `/tmp/x`, or `ws/link` in `ws/link/f.txt`), plus each link's onward
@@ -619,7 +619,7 @@ def _mac_read_profile_lines(spec: SandboxSpec) -> list[str]:
     # binary traverses them, never executes them). All forms are already
     # parent-resolved; resolving them again would follow each link to its
     # target and name the wrong file.
-    for link in _mac_link_forms(Path(sys.executable)):
+    for link in _link_forms(Path(sys.executable)):
         ancestors(link)
         quoted = _sbpl_escape(str(link))
         reads.add(f'(allow file-read* (literal "{quoted}"))')
@@ -754,6 +754,24 @@ class Sandbox:
         claims, different roots).
         """
         writable, readable = oneshot_roots(proposal)
+        # Symlink files on the operands' unresolved forms (shell only: fs
+        # targets arrive normalized). Two consumers: macOS turns each into a
+        # readlink literal (its ancestor-metadata model traverses the rest),
+        # while bubblewrap needs each link's PARENT bound — a link the
+        # namespace never mounts does not resolve, so the resolved target's
+        # bind alone is not enough (caught by Linux CI: the macOS model
+        # passed, bwrap failed the same test). Link parents join readable
+        # here, BEFORE resolving and clamping, so a link reaching outside
+        # the grant still fails closed (bind the granted part, refuse the
+        # rest) instead of widening it.
+        links: list[Path] = []
+        if proposal.tool == "shell.exec":
+            for operand in proposal.args.get("argv", [])[1:]:
+                if isinstance(operand, str) and operand.startswith("/"):
+                    links.extend(_link_forms(Path(operand)))
+        readable = tuple(
+            dict.fromkeys((*readable, *(f.parent for f in links)))
+        )
         # Resolved unconditionally: backends match resolved paths (SBPL
         # matches nothing unresolved), so an unclamped spec must not carry
         # raw operand forms. Clamp is idempotent over resolved roots.
@@ -762,15 +780,6 @@ class Sandbox:
         if clamp_to is not None:
             writable = clamp_roots(writable, clamp_to)
             readable = clamp_roots(readable, clamp_to)
-        # Symlink files on the operands' unresolved forms (shell only: fs
-        # targets arrive normalized). Without these the binary cannot even
-        # traverse `/tmp/x`-style operands on macOS — a loud, functionality-
-        # breaking regression G03 must not introduce.
-        links: list[Path] = []
-        if proposal.tool == "shell.exec":
-            for operand in proposal.args.get("argv", [])[1:]:
-                if isinstance(operand, str) and operand.startswith("/"):
-                    links.extend(_mac_link_forms(Path(operand)))
         spec = SandboxSpec(
             writable=writable,
             readable=readable,
