@@ -152,7 +152,7 @@ Root causes found (each reproduced in CI, fixed, re-run):
 - G08 follow-up recorded: `verify()` net/enumerate probes are vacuous on
   Linux (exception → "blocked"); must be strengthened, not relied upon.
 
-## G02 — Control-plane isolation (implemented; CI confirmation pending)
+## G02 — Control-plane isolation: VERIFIED
 
 New module `src/safety_gate/isolation.py` (~340 lines): `TrustedPaths`
 (keys/state/policy, resolved once), `IsolationError`, `check_roots`
@@ -228,4 +228,9 @@ removes. Zero assertion changes; all 6 still assert their original
 claims.
 
 - Local: `pytest -q` exit 0, `368 passed, 24 skipped` (was 331/24).
-- Linux/macOS CI: pending (this commit).
+- Run 48968789301 (commit 032ec87): 4/4 SUCCESS, every job `368
+  passed, 24 skipped` (Linux 3.11/3.12 prove the bwrap-absence half of
+  the forced-allow negatives; macOS 3.11/3.12 prove the SBPL-deny
+  half). Skip count unchanged (22 model-gated + 2 platform).
+  G02 complete: 6 fixture-layout fixes, zero assertion changes, no new
+  skips, no bypasses.
