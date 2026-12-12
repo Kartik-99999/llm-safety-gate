@@ -968,4 +968,22 @@ passthrough (PDP denies by name); redaction precision-over-recall
   surgery), audit-log-as-special-file (ESPIPE out of append /
   writes to /dev/zero silently discarded — trusted-state
   compromise shape, G02 non-goal, needs its own design decision).
-- CI re-run: pending (SHA + run number recorded on green).
+- Run 48994207762 (commit 9b2fe6e): 4/4 SUCCESS. Linux
+  3.11/3.12: `630 passed, 24 skipped`; macOS 3.11/3.12: `629
+  passed, 25 skipped` (local macOS identical: 629/25). The delta
+  is exactly the /dev/full refusal test: 0 skip mentions on Linux
+  (runs), 1 on macOS (skipped, no /dev/full). G09 complete.
+
+## G09 — Security testing: VERIFIED
+
+136 new tests across six batteries (properties, fuzz, faults,
+concurrency, tools-direct, adversarial), 11 product bugs found by
+the batteries and fixed at root cause (F1 ledger faults, normalize
+symlink-loop escape, ticket non-mapping TypeError, checkpoint-save
+tmp race, repair CR-split, verify non-dict AttributeError, verify
+nesting RecursionError, ledger device-file OOM, and the three-part
+viewer family: shared shape predicate, nested-leaf guards,
+tolerant scan reader), coverage src 90% with dashboard 100% and
+audited blind spots, real sandbox tests on both platforms every
+run, every skip reasoned and enumerated. No assertions weakened,
+no bypasses, no hidden skips.
