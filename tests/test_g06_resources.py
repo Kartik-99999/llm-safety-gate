@@ -99,9 +99,35 @@ def test_communicate_bounded_reaps_and_pins_streams():
     assert sleeper.poll() is not None
 
 
+def _process_state(pid: int) -> str:
+    """One-letter state, or 'gone'. Zombies count as dead below: a
+    SIGKILLed grandchild reparents to init, and only init can reap it —
+    the gate's guarantee is that the tree is KILLED, not that a
+    Docker-without-init host reaps the bodies."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        pass  # exists, owned by another uid — check state below
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():  # Linux: authoritative, no subprocess needed
+        try:
+            return stat.read_text().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, IndexError):
+            return "gone"  # exited between the signal check and the read
+    out = subprocess.run(
+        ["ps", "-o", "state=", "-p", str(pid)],
+        capture_output=True, text=True).stdout.strip()
+    return out.split()[0][:1] if out else "gone"
+
+
 def test_a_timeout_reaps_grandchildren_too(tmp_path):
     """Descendant cleanup: the timed-out group dies whole — the parent
-    shell AND the grandchild it spawned are both gone after."""
+    shell AND the grandchild it spawned are both killed. Polls briefly:
+    SIGKILL delivery is async, so an instant check would be timing, not
+    verification; the 5s bound is ~100x generous and returns at once on
+    success."""
     from safety_gate.tools.shell import exec_
 
     base = tmp_path.resolve()
@@ -117,11 +143,13 @@ def test_a_timeout_reaps_grandchildren_too(tmp_path):
     assert result.summary["timed_out"] is True
     for pid_file in ("parent.pid", "child.pid"):
         pid = int((base / pid_file).read_text().strip())
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            continue
-        raise AssertionError(f"PID from {pid_file} survived the group kill")
+        deadline = time.monotonic() + 5
+        state = _process_state(pid)
+        while state not in ("gone", "Z") and time.monotonic() < deadline:
+            time.sleep(0.05)
+            state = _process_state(pid)
+        assert state in ("gone", "Z"), (
+            f"PID from {pid_file} survived the group kill (state {state})")
 
 
 # ------------------------------------------------- B4 rlimits ---
