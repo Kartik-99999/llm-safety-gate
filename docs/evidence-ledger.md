@@ -46,6 +46,55 @@ without evidence.
 
 G00 verdict: **PARTIAL** (Linux execution + exact Ubuntu DENY string open → G01).
 
-## G01 — Linux CI (in progress)
+## G01 — Linux CI (in progress; 4/4 green, cleanup pending)
 
-- (pending) diagnostic CI probe results.
+Root causes found (each reproduced in CI, fixed, re-run):
+
+1. Bare GH runner denies mount-namespace ops to the job user: `unshare -U
+   -m true` → `cannot change root filesystem propagation: Permission
+   denied`; `apparmor_restrict_unprivileged_userns=1`. (Run 48958519893,
+   job 150582052926.) The gate correctly failed closed (231 skips via
+   `conftest.py:96`, 1 CLI deny). Fix: Linux jobs run in `--privileged`
+   containers (`python:3.1X-bookworm`) as non-root `tester`, where
+   `unshare`/`bwrap` succeed and `verify()` reports OK. Non-root is
+   load-bearing: `test_an_unwritable_log_file_stops_the_gate` skips as
+   root, so root execution would bypass a security test.
+2. REAL PRODUCT BUG — missing loader binds: first Linux execution failed
+   `verify()` with `bwrap: execvp .../.venv/bin/python: No such file or
+   directory` (run 48958837008). The binary was bound; its PT_INTERP
+   (`/lib64/ld-linux`) was not. Fix: `/lib`, `/lib64`, `/usr/lib64` in
+   `default_runtime_paths()` (`sandbox.py`).
+3. REAL PRODUCT BUG — package never bound: the child runs `-m
+   safety_gate.sandbox_runner`, but no spec bound the package dir, so every
+   Linux action would have died at import. Fix: `package_path_entry()`
+   ro-binds the sys.path entry (code-only; site-packages normally,
+   `<repo>/src` for editable installs). `verify()` now also asserts
+   `runner_import == ok`, proving the real entry point, not just a
+   stdlib-only probe.
+4. REAL PRODUCT BUG — `--ro-bind` of `/dev/null`, `/dev/urandom`:
+   bwrap mounts ro-binds `nodev`, so the child's stdin redirect failed
+   with EACCES (`cannot execute ...: [Errno 13] Permission denied:
+   '/dev/null'`, run 48963900364). Fix: dropped; `--dev /dev` already
+   provides working nodes. (macOS never reads this list.)
+5. REAL PRODUCT BUG — allowlisted shell binaries unbound: `/usr/bin/ls`
+   did not exist in the namespace. Fix: `for_policy` + harness bind
+   `_roots(policy, "shell.exec")` ro (least privilege: exactly the
+   authorized binaries); one-shot extras bind the approved binary ro
+   (`pep.py:_oneshot_sandbox`).
+6. TEST PORTABILITY — `/bin/ls` etc. hardcoded: merged-/usr resolves to
+   `/usr/bin/*`, disagreeing with exact-match policy. Fix: resolve
+   `ALLOWED_BIN`/`DENIED_BIN`/`SHELL_BIN` at import (`conftest.py:25-31`).
+   Product resolve-then-match behavior unchanged.
+7. TEST PORTABILITY — sysctl `kern.proc` probes are macOS-only (no such
+   symbol in glibc → AttributeError). Fix: platform-split with explicit
+   skipifs; Linux asserts host-PID invisibility + small count via /proc,
+   with a host-side control.
+
+- Run 48965427689: test-linux 3.11/3.12 SUCCESS, test-macos 3.11/3.12
+  SUCCESS (4/4 required jobs green). Linux tally: `331 passed, 24
+  skipped` — identical to macOS local (`pytest -q` exit 0, 331/24).
+  Skips: 22 model-gated + 2 platform-conditional, all reasoned (`-rs`).
+- Bare-runner viability: `probe-bare-runner` (continue-on-error) still
+  open — pending final reading, then removal with the other TEMPORARYs.
+- G08 follow-up recorded: `verify()` net/enumerate probes are vacuous on
+  Linux (exception → "blocked"); must be strengthened, not relied upon.
