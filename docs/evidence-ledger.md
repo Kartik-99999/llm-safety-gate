@@ -235,7 +235,7 @@ claims.
   G02 complete: 6 fixture-layout fixes, zero assertion changes, no new
   skips, no bypasses.
 
-## G03 — Capability-bound sandboxing (implemented; CI confirmation pending)
+## G03 — Capability-bound sandboxing: VERIFIED
 
 Two halves: per-action specs (both platforms) and genuine macOS read
 confinement. The macOS half was an investigation first — every element
@@ -339,4 +339,15 @@ spawn-layer pass.
 - Local: `pytest -q` exit 0, `382 passed, 24 skipped` (was 368/24:
   +1 shadow, +3 clamp, +4 split-grant/edge, +5 profile units, +1
   operand-link).
-- Linux/macOS CI: pending (this commit).
+- Run 48973149602 (commit e122ab3): 4/4 SUCCESS, every job `382
+  passed, 24 skipped`. The intermediate run 48972724175 (commit
+  685daca) went 2/2 macOS green + 2/2 Linux red on exactly one test
+  (`test_shell_operand_through_a_symlinked_dir_works`) — the bwrap
+  link-parent gap above — and the fix commit turned all four green
+  with no other changes. Skip count unchanged (22 model-gated + 2
+  platform). G03 complete: one test strengthened (read-confinement
+  unconditional), two re-anchored onto `for_action` (same guarantees
+  + minimality), zero assertions weakened, no bypasses. Residual R3
+  (macOS reads unconfined) CLOSED: `confines_reads = True` both
+  backends, proven by `verify()` + unconditional independence test on
+  both platforms.
