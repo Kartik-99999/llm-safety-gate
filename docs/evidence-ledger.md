@@ -809,7 +809,7 @@ Audit 2026-12-12 (code-read + macOS probes; implementation not started):
   preflight will cover it too); `verify()` message shape
   ("self-test check" — the passthrough negative test pins it).
 
-## G08 — Sandbox verification: IN PROGRESS (implementation; CI pending)
+## G08 — Sandbox verification: VERIFIED
 
 - D2 shipped (errno-strict probe): every denial reports
   `blocked:<ERRNO>`; positives (runner import, write/read inside,
@@ -859,3 +859,12 @@ building — run on both platforms with no backend.
 - Local: `pytest -q` exit 0, `492 passed, 24 skipped` (was 474/24:
   +18 G08). Skips unchanged (22 model + 2 platform). Suite wall
   time 25s → 30s (verify_deployed spawns in CLI-driven tests).
+- Run 48986616999 (commit 46965be): macOS 2/2 green, Linux 2/2 red
+  on exactly one cause (442 identical occurrences): the network
+  check predicted ENETUNREACH, CI observed ECONNREFUSED — the new
+  failure message named actual-vs-expected, so diagnosis was one
+  grep. Corrected to the observation (commit df465da, no test
+  touched). Run 48986932659: 4/4 SUCCESS, every job `492 passed,
+  24 skipped`. G08 complete: errno-strict deployed-profile checks
+  with positive controls on both platforms, preflight before every
+  exec, dispatch denies preflight failure.
