@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import json
 
-from safety_gate.audit import AuditLog
-
 from conftest import ALLOWED_BIN
+
+from safety_gate.audit import AuditLog
 
 
 def _decisions(harness):

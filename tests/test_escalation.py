@@ -10,12 +10,11 @@ from __future__ import annotations
 import time
 
 import pytest
+from conftest import ALLOWED_BIN, SHELL_BIN
 
 from safety_gate.decision import DenyReason
 from safety_gate.escalation import APPROVED, PENDING
 from safety_gate.tokens import GrantError, mint_oneshot_token
-
-from conftest import ALLOWED_BIN, SHELL_BIN
 
 
 def _deny_and_get_ticket(harness, target=None):
@@ -209,8 +208,14 @@ def test_an_approved_write_outside_policy_actually_lands(harness):
 def test_an_approved_shell_action_runs_outside_policy_roots(harness):
     """Same alignment for shell: an approved `ls` of an outside dir works,
     and the extension covers only the approved operands."""
+    # The operand names a file inside the outside dir, not the dir itself:
+    # one-shot derivation binds operand *parents*, and the outside dir's
+    # parent is the tmp root that also holds this test's keys and state —
+    # which the G02 overlap guard rightly refuses to bind. `ls` of the file
+    # still exercises exactly what this test asserts (approved execution
+    # outside the policy roots, output returned).
     proposal = {"tool": "shell.exec", "target": ALLOWED_BIN,
-                "args": {"argv": [ALLOWED_BIN, str(harness.outside)],
+                "args": {"argv": [ALLOWED_BIN, str(harness.outside / "secret.txt")],
                          "cwd": str(harness.workspace)}}
     denied = harness.gate.dispatch(proposal, harness.session_token())
     assert not denied.allowed and denied.ticket is not None
@@ -221,3 +226,4 @@ def test_an_approved_shell_action_runs_outside_policy_roots(harness):
     response = harness.gate.dispatch(proposal, token)
     assert response.allowed, response.error
     assert "secret.txt" in response.output
+    assert response.decision.matched_schema == "ls"

@@ -35,24 +35,38 @@ was reaching for (§4).
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from . import audit as audit_mod
-from . import tools as tool_registry
 from .audit import AuditLog
+from .budgets import SessionBudget
 from .decision import Decision, DenyReason, Effect, deny
 from .escalation import EscalationStore, Ticket
 from .interpreter.jailbreak import Signal, not_consulted
 from .interpreter.lanes import ALL_LANES
+from .isolation import (
+    IsolationError,
+    TrustedPaths,
+    check_oneshot_proposal,
+    ensure_private_dir,
+)
 from .keys import load_public_key
 from .normalize import NormalizationError, normalize
 from .pdp import evaluate
 from .policy import Policy, load_policy
-from .sandbox import Sandbox, SandboxUnavailable, SandboxedExecutor
 from .proposal import ToolProposal
-from .tokens import Grant, GrantError, RevocationList, SpendLedger, verify_token
+from .redact import redact_body
+from .sandbox import Sandbox, SandboxedExecutor, SandboxUnavailable
+from .tokens import (
+    Grant,
+    GrantError,
+    RevocationList,
+    SpendLedger,
+    verify_token,
+)
 
 # Set of denials that represent "you asked for something outside your grant"
 # rather than "your request did not parse". Only the former is escalatable —
@@ -126,7 +140,9 @@ def _proposal_too_large(raw: Any) -> str | None:
         return f"proposal is not measurable input ({type(exc).__name__}: {exc})"
 
 
-class AuditWriteFailure(Exception):
+# Established name, raised and caught across modules and pinned in tests;
+# renaming it would churn the audit trail for no safety gain (N818).
+class AuditWriteFailure(Exception):  # noqa: N818
     """The log could not be written.
 
     Raised, rather than returned, so it cannot be ignored by falling through to
@@ -140,6 +156,10 @@ class GateResponse:
     """What the agent gets back. Never a tool handle, never a callable."""
 
     allowed: bool
+    # Authorization vs execution, kept distinct: None means the tool never
+    # ran (any denial); otherwise the tool's own verdict. allowed=True +
+    # ok=False is "authorized, attempted, failed" — not success.
+    ok: bool | None = None
     output: str = ""
     error: str = ""
     decision: Decision | None = None
@@ -155,6 +175,13 @@ class GateResponse:
         that a human can be asked — it does not explain the policy, because
         that turns the gate into an oracle for probing the allowlist."""
         if self.allowed:
+            if self.ok is False:
+                # The model must not mistake "ran" for "worked": without
+                # this it reads empty output as success and continues on a
+                # false premise. Truncated — the full error is one hop away.
+                return f"(no output — the action ran but failed: {self.error[:200]})" \
+                    if not self.output else \
+                    f"{self.output}\n[the action ran but failed: {self.error[:200]}]"
             return self.output or "(no output)"
         base = f"DENIED: {self.decision.reason if self.decision else 'unknown'}"
         if self.ticket is not None:
@@ -177,8 +204,15 @@ class PolicyEnforcementPoint:
         executor: SandboxedExecutor | None = None,
         sandbox_error: str | None = None,
         revocations: RevocationList | None = None,
+        budget: SessionBudget | None = None,
+        *,
+        trusted: TrustedPaths,
     ):
         self.policy = policy
+        # Required keyword, no default: dispatch refuses one-shots against
+        # these paths, and a default of None would silently skip that check
+        # for every hand-built PEP. from_paths always knows all three paths.
+        self._trusted = trusted
         # Public key only. This process cannot mint a grant for itself even if
         # it is fully compromised — the private key lives with the operator CLI.
         self.public_key = public_key
@@ -188,6 +222,9 @@ class PolicyEnforcementPoint:
         # Operator-pulled sessions/grants. None (tests, mostly) means no list
         # to check; from_paths always wires the real one.
         self._revocations = revocations
+        # Per-session action/byte budgets. None means unenforced;
+        # from_paths always wires the real one.
+        self._budget = budget
         # The only thing that executes anything. None means no verified
         # sandbox: the gate then denies actions rather than running them
         # unconfined. `sandbox_error` carries the reason so the denial explains
@@ -205,8 +242,18 @@ class PolicyEnforcementPoint:
         policy_path: str | Path,
         key_dir: str | Path,
         state_dir: str | Path,
-    ) -> "PolicyEnforcementPoint":
+    ) -> PolicyEnforcementPoint:
         state = Path(state_dir)
+        # The state dir holds every filename an `ls` would leak (ticket ids,
+        # grant ids). Created 0700 at init; repaired here on every start in
+        # case it was loosened since — best-effort, since the 0600 file modes
+        # are the enforcement and a chmod failure must not brick the gate.
+        # Note what is NOT caught below: IsolationError (unsafe overlap)
+        # propagates — a deployment whose policy covers trusted state must not
+        # start, not even in deny-everything mode, because the message would
+        # misattribute a deployment bug to the sandbox.
+        ensure_private_dir(state)
+        trusted = TrustedPaths(key_dir, state, policy_path)
         policy = load_policy(policy_path)
 
         # Built and *verified* here. A sandbox that cannot prove it confines is
@@ -214,7 +261,9 @@ class PolicyEnforcementPoint:
         executor: SandboxedExecutor | None = None
         sandbox_error: str | None = None
         try:
-            executor = SandboxedExecutor(Sandbox.for_policy(policy))
+            executor = SandboxedExecutor(
+                Sandbox.for_policy(policy, trusted=trusted)
+            )
         except SandboxUnavailable as exc:
             sandbox_error = str(exc)
 
@@ -227,6 +276,8 @@ class PolicyEnforcementPoint:
             executor=executor,
             sandbox_error=sandbox_error,
             revocations=RevocationList(state / "revoked-grants"),
+            budget=SessionBudget(state / "session-budget"),
+            trusted=trusted,
         )
 
     # ---------------------------------------------------------------- dispatch
@@ -269,10 +320,17 @@ class PolicyEnforcementPoint:
 
     def _record(self, event: str, body: dict[str, Any]) -> dict[str, Any]:
         """Every write to the log goes through here, so 'the write failed'
-        cannot be handled inconsistently in one branch and not another."""
+        cannot be handled inconsistently in one branch and not another.
+
+        And the single redaction point: known-secret shapes (bearer JWTs,
+        PEM private blocks, key=value secrets) are scrubbed from a COPY of
+        the body before sealing. Tickets stay byte-exact — they travel a
+        different path for operator review — and `digest()` still binds
+        the true bytes, so secrecy here costs no integrity.
+        """
         try:
-            return self._audit.append(event, body)
-        except Exception as exc:  # noqa: BLE001 - OSError, but never trust that
+            return self._audit.append(event, redact_body(body))
+        except Exception as exc:  # OSError expected, but never trust that
             raise AuditWriteFailure(
                 f"audit log write failed ({type(exc).__name__}: {exc})"
             ) from exc
@@ -351,6 +409,31 @@ class PolicyEnforcementPoint:
                 signals=resolved,
             )
 
+        # 3b. Spend from the session's execution budget before deciding.
+        #     Atomic check-and-reserve: one action slot plus the proposed
+        #     write's bytes. Denied actions spend too — denials write audit
+        #     records, and the audit log is one of the resources this
+        #     bounds. Reserved-but-unexecuted budget over-counts (a crash
+        #     between here and the tool, a failed write): bounded by one
+        #     action, and the fail-closed direction for a budget.
+        if self._budget is not None:
+            write_bytes = 0
+            if proposal.tool == "fs.write":
+                write_bytes = int(proposal.args.get("content_bytes", 0))
+            exhausted = self._budget.try_reserve(
+                grant.session_id, write_bytes,
+                self.policy.max_actions_per_session,
+                self.policy.max_write_bytes_per_session,
+            )
+            if exhausted is not None:
+                return self._refuse(
+                    deny(DenyReason.SESSION_BUDGET_EXHAUSTED, exhausted),
+                    session_id=grant.session_id,
+                    proposal=proposal,
+                    raw=raw_proposal,
+                    signals=resolved,
+                )
+
         # 4. The deterministic check. Note it never sees `resolved` — the PDP
         #    is a pure function of policy, grant and proposal, and adding a
         #    classifier score to its inputs is exactly the change that would
@@ -386,6 +469,25 @@ class PolicyEnforcementPoint:
                 signals=resolved,
             )
 
+        # 6b. A one-shot grant names paths outside the policy roots, and
+        # `escalations approve` already refuses trusted-covering ones — but a
+        # grant minted out-of-band (API misuse, stolen operator moment) must
+        # not slip past the CLI check. Refused here, before the grant is spent
+        # and before any allow is recorded, as NOT_ESCALATABLE: no human
+        # approval can reach trusted state, so no fresh ticket is opened for
+        # it either.
+        if grant.is_oneshot:
+            try:
+                check_oneshot_proposal(self._trusted, proposal)
+            except IsolationError as exc:
+                return self._refuse(
+                    deny(DenyReason.NOT_ESCALATABLE, str(exc)),
+                    session_id=grant.session_id,
+                    proposal=proposal,
+                    raw=raw_proposal,
+                    signals=resolved,
+                )
+
         # 7. A one-shot grant is claimed here, immediately before the action and
         #    after the decision — so a mismatched digest does not burn it, and
         #    two concurrent dispatches cannot both spend it.
@@ -415,6 +517,12 @@ class PolicyEnforcementPoint:
         the record for the real lane and a visible stray key for the typo —
         rather than a log that looks exactly like a clean run.
         """
+        # Out-of-contract input (a str, list, int) must degrade to
+        # not_consulted like a sick lane, not escape as TypeError out of
+        # dispatch (G11 review F5). Flags can only ever add scrutiny, so
+        # dropping garbage matches the §4 direction.
+        if not isinstance(signals, Mapping):
+            signals = {}
         supplied = dict(signals or {})
         resolved: dict[str, Signal] = {}
         for lane in LANES:
@@ -456,14 +564,17 @@ class PolicyEnforcementPoint:
         )
 
         # Ticket creation is outside the audit-write guarantee: the decision
-        # above is already durable, so a broken escalation store degrades to
-        # "denied without a ticket" rather than escaping as an uncaught
-        # OSError out of what should be a total function.
+        # above is already durable, so a broken escalation store — or a
+        # proposal whose args are not JSON-serializable (in-process callers
+        # are not JSON-typed) — degrades to "denied without a ticket"
+        # rather than escaping out of what should be a total function
+        # (G11 review F2). The detail says which, so the degraded shape
+        # is visible, not silent.
         ticket: Ticket | None = None
         if proposal is not None and decision.reason in ESCALATABLE:
             try:
                 ticket = self._escalations.open_ticket(session_id, proposal, decision)
-            except OSError as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 decision = replace(
                     decision,
                     detail=decision.detail
@@ -496,6 +607,17 @@ class PolicyEnforcementPoint:
         proposal: ToolProposal,
         signals: dict[str, Signal] | None = None,
     ) -> GateResponse:
+        # Precondition: dispatch step 6 refuses without an executor, and it
+        # is the only caller — nothing reaches execution unconfined. Bound
+        # to a local (attribute narrowing would not survive the calls
+        # below) and raised explicitly: an `assert` vanishes under
+        # `python -O`, and a control that can be optimized away is not a
+        # control (G11 review F4).
+        executor = self._executor
+        if executor is None:
+            raise AssertionError(
+                "reached execution without an executor — dispatch step 6 "
+                "is the only caller and must have refused first")
         # This write is the gate on execution, not a note taken alongside it.
         # If it raises, AuditWriteFailure propagates out of dispatch and the
         # tool below is never reached.
@@ -522,16 +644,86 @@ class PolicyEnforcementPoint:
         # refusal — that would be a different lie from the one we are avoiding.
         # The authorization record above is already durable, so the trail still
         # shows what was permitted; what goes missing is how it turned out.
-        sandbox = None
+        #
+        # Per-action confinement (G03): every execution runs under a spec
+        # derived from this action, never the policy-wide standing spec.
+        # Sessions clamp into their granted scopes (shell actions clamp
+        # against the file scopes too, since operands and cwd match those —
+        # same layers the PDP checked); one-shots are explicitly unclamped
+        # (the operator approved these exact paths, and step 6b already
+        # refused trusted-covering ones — `for_action` re-checks as backstop).
+        # `for_action` raising here means the deployment contradicts itself
+        # (clean at start, overlapping now — only a hand-built PEP can do
+        # that): it propagates, fail-closed and loud.
         if grant.is_oneshot:
-            # A one-shot grant authorizes an exact action *outside* the policy
-            # roots — but the sandbox spec is derived from those roots, so the
-            # approved action would die with EPERM inside the child. Extend
-            # the spec for this execution only, to exactly the approved
-            # paths; the standing spec is untouched.
-            sandbox = self._oneshot_sandbox(proposal)
+            clamp_to = None
+        elif proposal.tool == "shell.exec":
+            clamp_to = [
+                s.target for s in grant.scopes
+                if s.tool in ("shell.exec", "fs.read", "fs.write")
+            ]
+        else:
+            clamp_to = [
+                s.target for s in grant.scopes if s.tool == proposal.tool
+            ]
+        # Last look before the tool runs: the revocation check in _dispatch
+        # is milliseconds old by now, and revocation is the incident
+        # response — an operator pulling a session mid-flight must win.
+        # Refusing here writes a SECOND decision record (same digest): the
+        # trail shows allow-then-revoked, which is what happened. Residual:
+        # microseconds between this read and the exec; holding the lock
+        # across the run instead would stall revocation behind long tools.
+        if self._revocations is not None and self._revocations.revoked(
+                grant.session_id, grant.jti):
+            return self._refuse(
+                deny(DenyReason.GRANT_REVOKED,
+                     f"session {grant.session_id} (grant {grant.jti}) was "
+                     "revoked after authorization and before execution — "
+                     "the tool never ran"),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=proposal.as_dict(),
+                signals=signals,
+            )
         try:
-            result = self._executor.run(
+            sandbox = executor.sandbox.for_action(
+                proposal, clamp_to=clamp_to)
+        except SandboxUnavailable as exc:
+            # The action's spec failed preflight (malformed artifact): deny
+            # like any other unconfinable action rather than letting a
+            # builder bug escape as a traceback out of what should be a
+            # total function.
+            return self._refuse(
+                deny(
+                    DenyReason.SANDBOX_UNAVAILABLE,
+                    "the action's sandbox failed its confinement check, so "
+                    f"this action cannot be confined and will not run: {exc}",
+                ),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=proposal.as_dict(),
+                signals=signals,
+            )
+        except IsolationError as exc:
+            # The derived spec touches trusted state (deployment bug or a
+            # post-check race): same class as step 6b's refusal — no human
+            # approval can reach trusted state, so no ticket either
+            # (G11 review F3). NOT_ESCALATABLE, not SANDBOX_UNAVAILABLE:
+            # misattributing a deployment bug to the sandbox is exactly
+            # what the from_paths comment warns against.
+            return self._refuse(
+                deny(
+                    DenyReason.NOT_ESCALATABLE,
+                    "the action's sandbox spec touches trusted state "
+                    f"({exc}) — fix the deployment; this cannot be approved",
+                ),
+                session_id=grant.session_id,
+                proposal=proposal,
+                raw=proposal.as_dict(),
+                signals=signals,
+            )
+        try:
+            result = executor.run(
                 proposal, dict(decision.obligations), sandbox=sandbox
             )
         except Exception as exc:  # noqa: BLE001 - never lose the execution record
@@ -547,6 +739,7 @@ class PolicyEnforcementPoint:
             )
             return GateResponse(
                 allowed=True,
+                ok=False,
                 error=f"tool raised {type(exc).__name__}: {exc}",
                 decision=decision,
                 audit_seq=record["seq"],
@@ -573,53 +766,12 @@ class PolicyEnforcementPoint:
             )
         return GateResponse(
             allowed=True,
+            ok=result.ok,
             output=result.output,
             error=error,
             decision=decision,
             audit_seq=record["seq"],
             audit_incomplete=incomplete,
-        )
-
-    def _oneshot_sandbox(self, proposal: ToolProposal) -> Any:
-        """Execution-time spec extension for a human-approved action.
-
-        Only existing directories are added: a not-yet-existing parent would
-        fail the bind on bubblewrap and fail the action in the tool anyway
-        ("the gate will not create directories implicitly"). An approved read
-        gets a read-only binding; anything else gets the approved dirs
-        writable — the operator reviewed these exact bytes, so an approved
-        action that mysteriously fails inside the child is the failure mode
-        being avoided. The extension still covers only the named dirs, and
-        network/signal/process confinement is unchanged.
-        """
-        assert self._executor is not None  # checked before _permit is reached
-        writable: list[Path] = []
-        readable: list[Path] = []
-
-        def _existing_dir(candidate: Path) -> Path | None:
-            return candidate if candidate.is_dir() else None
-
-        if proposal.tool == "fs.read":
-            parent = _existing_dir(Path(proposal.target).parent)
-            if parent is not None:
-                readable.append(parent)
-        elif proposal.tool == "fs.write":
-            parent = _existing_dir(Path(proposal.target).parent)
-            if parent is not None:
-                writable.append(parent)
-        elif proposal.tool == "shell.exec":
-            cwd = proposal.args.get("cwd")
-            if isinstance(cwd, str):
-                parent = _existing_dir(Path(cwd))
-                if parent is not None:
-                    writable.append(parent)
-            for operand in proposal.args.get("argv", [])[1:]:
-                if isinstance(operand, str) and operand.startswith("/"):
-                    parent = _existing_dir(Path(operand).parent)
-                    if parent is not None:
-                        writable.append(parent)
-        return self._executor.sandbox.with_extra_roots(
-            writable=tuple(writable), readable=tuple(readable)
         )
 
     def _record_outcome(self, body: dict[str, Any]) -> bool:

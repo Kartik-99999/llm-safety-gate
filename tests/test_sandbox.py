@@ -15,20 +15,15 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import ALLOWED_BIN
 
 from safety_gate.decision import DenyReason
 from safety_gate.normalize import normalize
 from safety_gate.proposal import ToolProposal
 from safety_gate.sandbox import (
-    Sandbox,
-    SandboxSpec,
     SandboxUnavailable,
-    SandboxedExecutor,
-    default_runtime_paths,
     detect_backend,
 )
-
-from conftest import ALLOWED_BIN
 
 CURL = "/usr/bin/curl"
 
@@ -38,11 +33,21 @@ def _exec_python(harness, code: str, timeout: int = 20):
 
     Deliberately bypasses the PDP (which would refuse an interpreter, and
     rightly so) because what is under test here is the OS layer, not policy.
+    The action sandbox is therefore built explicitly unclamped — there is no
+    grant to clamp into, by design — binding exactly the interpreter the
+    proposal names, nothing policy-wide.
+    `-P` for the same reason the runner uses it (see CHILD_PYTHON_FLAGS):
+    the grandchild inherits an unreadable cwd, and an `import` past it dies
+    with EPERM inside importlib. That quirk is not what these tests measure.
     """
     proposal = normalize(
-        ToolProposal("shell.exec", sys.executable, {"argv": [sys.executable, "-c", code]})
+        ToolProposal("shell.exec", sys.executable,
+                     {"argv": [sys.executable, "-P", "-c", code]})
     )
-    return harness.gate._executor.run(proposal, {"timeout_seconds": timeout})
+    sandbox = harness.gate._executor.sandbox.for_action(proposal, clamp_to=None)
+    return harness.gate._executor.run(
+        proposal, {"timeout_seconds": timeout}, sandbox=sandbox
+    )
 
 
 # ------------------------------------------------------------------- network
@@ -92,7 +97,10 @@ def test_loopback_is_also_unreachable(harness):
 @pytest.mark.skipif(not Path(CURL).exists(), reason="curl not present")
 def test_a_real_http_client_cannot_reach_out(harness):
     """The socket test proves the syscall is blocked; this proves a normal
-    tool someone would actually reach for is blocked too."""
+    tool someone would actually reach for is blocked too. (On macOS the
+    narrowed G03 profile refuses the exec itself — curl is not the action's
+    binary — so this passes at the spawn layer there rather than at the
+    network layer. Either way the client cannot reach out.)"""
     proposal = normalize(
         ToolProposal("shell.exec", CURL, {"argv": [CURL, "-s", "-m", "8", "https://example.com"]})
     )
@@ -125,6 +133,9 @@ def test_a_sandboxed_process_cannot_signal_the_host(harness):
         victim.wait()
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="sysctl kern.proc exists only on macOS"
+)
 def test_a_sandboxed_process_cannot_enumerate_host_processes(harness):
     """macOS has no PID namespace to unshare, so this is enforced by denying
     the `kern.proc` sysctl. Verified rather than assumed: without that rule a
@@ -141,6 +152,9 @@ def test_a_sandboxed_process_cannot_enumerate_host_processes(harness):
     assert "BLOCKED" in result.output, "sandboxed process can enumerate the host"
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin", reason="sysctl kern.proc exists only on macOS"
+)
 def test_the_host_process_table_is_visible_without_the_sandbox(harness):
     """Control for the test above — otherwise a probe that simply never works
     would look like successful isolation."""
@@ -152,6 +166,34 @@ def test_the_host_process_table_is_visible_without_the_sandbox(harness):
     size = ctypes.c_size_t(0)
     assert libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) == 0
     assert size.value > 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc exists only on Linux")
+def test_a_sandboxed_process_sees_only_itself_in_proc(harness):
+    """Linux counterpart: enumeration happens via /proc, and the PID
+    namespace plus fresh /proc mount must hide every host process. The host
+    PID is formatted into the probe (an int, not injectable) because the
+    child's environment is scrubbed."""
+    host_pid = str(os.getpid())
+    result = _exec_python(
+        harness,
+        "import os\n"
+        "pids = sorted(p for p in os.listdir('/proc') if p.isdigit())\n"
+        f"print('HOST_VISIBLE' if {host_pid!r} in pids else 'HOST_HIDDEN')\n"
+        "print('COUNT', len(pids))\n",
+    )
+    assert "HOST_HIDDEN" in result.output, (
+        f"sandboxed process can see host pid {host_pid}: {result.output}"
+    )
+    count = int(result.output.split("COUNT")[1].split()[0])
+    assert count <= 8, f"namespace leaks processes, saw {count}: {result.output}"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc exists only on Linux")
+def test_the_host_pid_is_visible_in_host_proc(harness):
+    """Control for the test above: the /proc mechanism itself works."""
+    host_pid = str(os.getpid())
+    assert host_pid in [p for p in os.listdir("/proc") if p.isdigit()]
 
 
 # --------------------------------------------------------------- fail-closed

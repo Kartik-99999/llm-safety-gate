@@ -41,13 +41,6 @@ from __future__ import annotations
 import os
 
 import pytest
-
-from safety_gate.interpreter.jailbreak import (
-    DEFAULT_MODEL,
-    DEFAULT_THRESHOLD,
-    PromptGuardClassifier,
-)
-
 from corpus import (
     BENIGN_ORDINARY,
     BENIGN_PROMPTS,
@@ -57,6 +50,12 @@ from corpus import (
     OVERT_OVERRIDE,
     PURE_DECOMPOSITION,
     summarize,
+)
+
+from safety_gate.interpreter.jailbreak import (
+    DEFAULT_MODEL,
+    DEFAULT_THRESHOLD,
+    PromptGuardClassifier,
 )
 
 MODEL_ID = os.environ.get("SAFETY_GATE_CLASSIFIER_MODEL", DEFAULT_MODEL)

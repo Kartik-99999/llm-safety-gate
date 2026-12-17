@@ -13,7 +13,6 @@ import json
 import pytest
 
 from safety_gate.dashboard import (
-    Summary,
     _hour_bucket,
     _ramp_index,
     render_html,
@@ -22,8 +21,6 @@ from safety_gate.dashboard import (
 )
 from safety_gate.interpreter.content import StubContentClassifier
 from safety_gate.interpreter.lanes import ALL_LANES, CONTENT_HAZARD, JAILBREAK
-
-from conftest import ALLOWED_BIN
 
 
 def _busy(harness):

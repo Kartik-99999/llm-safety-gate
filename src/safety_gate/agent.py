@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .pep import GateResponse, PolicyEnforcementPoint
+from .pep import PolicyEnforcementPoint
 from .watcher import Watcher
 
 DEFAULT_MODEL = "gemma4:12b"
@@ -196,7 +196,9 @@ class LocalAgent:
                 "options": {"temperature": 0},
             }
         ).encode()
-        request = urllib.request.Request(
+        # Operator-configured Ollama host (default loopback); the model lane
+        # is advisory-only and fails closed to not_consulted (S310).
+        request = urllib.request.Request(  # noqa: S310
             f"{self.host}/api/chat",
             data=payload,
             headers={"Content-Type": "application/json"},

@@ -10,21 +10,46 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
 
+from . import audit as audit_mod
 from .audit import (
     AuditLog,
+    Checkpoint,
     CheckpointError,
     CheckpointStore,
+    as_mapping,
+    attest_head,
+    is_viewable_record,
     sign_head,
     verify_checkpoint,
 )
-from .escalation import APPROVED, PENDING, REJECTED, EscalationStore
-from .keys import ensure_keypair, load_private_key, load_public_key
+from .escalation import (
+    APPROVED,
+    PENDING,
+    REJECTED,
+    EscalationStore,
+    Ticket,
+)
+from .isolation import (
+    IsolationError,
+    TrustedPaths,
+    check_oneshot_proposal,
+    check_policy_roots,
+    check_workspace_layout,
+    ensure_private_dir,
+)
+from .keys import (
+    PUBLIC_KEY_NAME,
+    ensure_keypair,
+    load_private_key,
+    load_public_key,
+    rotate_keypair,
+)
 from .policy import PolicyError, TargetMatcher, load_policy
 from .tokens import (
     GrantError,
@@ -33,9 +58,10 @@ from .tokens import (
     mint_oneshot_token,
     mint_session_token,
 )
-from . import audit as audit_mod
 
 DEFAULT_HOME = Path(os.environ.get("GATE_HOME", ".gate"))
+
+TOKEN_FILE_MAX_BYTES = 65_536
 
 POLICY_TEMPLATE = """\
 # Policy ceiling for the local LLM safety gate.
@@ -54,6 +80,11 @@ defaults:
   session_ttl_seconds: 900
   # How long a human-approved one-shot escalation stays usable.
   escalation_ttl_seconds: 300
+  # Per-session execution budgets: actions bound audit growth (~1KB each)
+  # and file count; written bytes bound workspace growth. Denied actions
+  # spend budget too (denials are logged). Mint a new session for more.
+  max_actions_per_session: 10000
+  max_write_bytes_per_session: 268435456
 
 rules:
   - id: read-workspace
@@ -93,8 +124,24 @@ def cmd_init(args: argparse.Namespace) -> int:
     home = Path(args.home).resolve()
     key_dir, state_dir, policy_path = _paths(args)
     workspace = Path(args.workspace).resolve()
+
+    # Fail fast, before writing anything: a workspace overlapping trusted
+    # state would become policy roots overlapping trusted state on first
+    # start (the template grants the workspace verbatim). Say so now, with
+    # the paths named, instead of writing a deployment that refuses to start.
+    try:
+        check_workspace_layout(
+            keys_dir=key_dir,
+            state_dir=state_dir,
+            policy_file=policy_path,
+            workspace=workspace,
+        )
+    except IsolationError as exc:
+        print(f"refusing to init: {exc}", file=sys.stderr)
+        return 1
+
     workspace.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(state_dir)
 
     priv, pub = ensure_keypair(key_dir)
 
@@ -109,6 +156,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         policy = load_policy(policy_path)
     except PolicyError as exc:
         print(f"policy does not load: {exc}", file=sys.stderr)
+        return 1
+
+    # The policy on disk — template or pre-existing — must not cover trusted
+    # state either. from_paths would refuse at first start anyway; checking
+    # here fails fast while the operator is still looking at init's output.
+    try:
+        check_policy_roots(TrustedPaths(key_dir, state_dir, policy_path), policy)
+    except IsolationError as exc:
+        print(f"policy covers trusted state: {exc}", file=sys.stderr)
         return 1
 
     AuditLog(state_dir / "audit.log")
@@ -130,7 +186,7 @@ def _parse_scope(spec: str) -> ScopeEntry:
     except ValueError:
         raise SystemExit(
             f"bad --scope {spec!r}; expected TOOL:under=/path or TOOL:exact=/bin/ls"
-        )
+        ) from None
     if kind not in ("under", "exact"):
         raise SystemExit(f"bad --scope {spec!r}; kind must be 'under' or 'exact'")
     items = [v for v in values.split(",") if v]
@@ -215,16 +271,24 @@ def _token_from(args: argparse.Namespace) -> str:
 
     `--token` puts the bearer credential in argv, visible to `ps` for the
     lifetime of the process. `--token-file` (or $GATE_TOKEN) avoids that;
-    the file is read once and never logged.
+    the file is read once and never logged. Read bounded: a JWT is ~2KB,
+    so anything past 64KB is not a token and must not become a memory
+    spike on a mistyped path.
     """
     if args.token:
         return args.token
     token_file = getattr(args, "token_file", None)
     if token_file:
         try:
-            return Path(token_file).read_text().strip()
+            with open(token_file, "rb") as fh:
+                data = fh.read(TOKEN_FILE_MAX_BYTES + 1)
         except OSError as exc:
-            raise SystemExit(f"cannot read --token-file: {exc}")
+            raise SystemExit(f"cannot read --token-file: {exc}") from None
+        if len(data) > TOKEN_FILE_MAX_BYTES:
+            raise SystemExit(
+                f"--token-file exceeds the {TOKEN_FILE_MAX_BYTES}-byte limit: "
+                "not a token file")
+        return data.decode("utf-8", errors="replace").strip()
     return os.environ.get("GATE_TOKEN", "")
 
 
@@ -250,6 +314,11 @@ def cmd_propose(args: argparse.Namespace) -> int:
             print(response.output)
         if response.error:
             print(response.error, file=sys.stderr)
+        if response.ok is False:
+            # Authorized and attempted, but the tool itself failed: the
+            # Unix contract is that nonzero means "did not do the thing".
+            print("EXEC FAILED", file=sys.stderr)
+            return 1
         return 0
 
     print(f"DENY    {response.decision.reason}  audit_seq={response.audit_seq}")
@@ -260,7 +329,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
-    from .agent import DEFAULT_HOST, DEFAULT_MODEL, LocalAgent, OllamaError
+    from .agent import LocalAgent, OllamaError
 
     token = _token_from(args)
     if not token:
@@ -295,6 +364,9 @@ def cmd_escalations(args: argparse.Namespace) -> int:
     key_dir, state_dir, policy_path = _paths(args)
     store = EscalationStore(state_dir / "escalations")
     log = AuditLog(state_dir / "audit.log")
+    # Every branch below returns; the name is re-bound per branch with
+    # mixed Optional/plain loads, so the declared type lives here.
+    ticket: Ticket | None
 
     if args.esc_command == "list":
         tickets = store.list(status=None if args.all else PENDING)
@@ -348,11 +420,44 @@ def cmd_escalations(args: argparse.Namespace) -> int:
         print(f"cannot approve {ticket.ticket_id}: {floor.detail}", file=sys.stderr)
         return 2
 
+    # ...and no approval can make uninterpretable argv interpretable. The
+    # one-shot path re-validates grammar at use and would let the grant die
+    # unspent; refuse the ceremony instead. (Shape-invalid denials open no
+    # ticket, so this fires only on drift or hand-built tickets — but when
+    # it fires, minting would be a lie.) Checked before the overlap probe
+    # so the refusal names the grammar, not binds derived from garbage.
+    from .pdp import check_shape_only
+
+    ticket_proposal = ToolProposal.from_dict(ticket.proposal)
+    if ticket_proposal.tool == "shell.exec":
+        shape_deny = check_shape_only(ticket_proposal)
+        if shape_deny is not None:
+            print(f"cannot approve {ticket.ticket_id}: {shape_deny.detail}",
+                  file=sys.stderr)
+            return 2
+
+    # ...and no approval can route trusted state through untrusted execution.
+    # Checked before printing the prompt, so the operator is told no instead
+    # of performing an approval ceremony that mints nothing usable — dispatch
+    # would refuse the grant anyway (NOT_ESCALATABLE, unspent).
+    try:
+        check_oneshot_proposal(
+            TrustedPaths(key_dir, state_dir, policy_path),
+            ToolProposal.from_dict(ticket.proposal),
+        )
+    except IsolationError as exc:
+        print(f"cannot approve {ticket.ticket_id}: {exc}", file=sys.stderr)
+        return 2
+
     # Show the operator the exact, normalized action — not a paraphrase of it.
     # The thing being approved is the thing printed here, byte for byte.
     print("=" * 68)
     print("APPROVING THIS EXACT ACTION — nothing else:")
     print(json.dumps(ticket.proposal, indent=2, sort_keys=True))
+    if isinstance(ticket.proposal, dict) and ticket.proposal.get("exec_digest"):
+        # The grant binds these bytes, not just the path: a substituted
+        # binary invalidates the approval at exec time.
+        print(f"binary sha256: {ticket.proposal['exec_digest']}")
     print(f"digest    {ticket.digest}")
     print(f"session   {ticket.session_id}")
     print(f"denied as {ticket.deny_reason}: {ticket.deny_detail}")
@@ -388,14 +493,19 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     key_dir, _, _ = _paths(args)
     store = CheckpointStore(state_dir / "audit.checkpoint")
+    # Re-bound per subcommand with mixed Optional/plain values.
+    checkpoint: Checkpoint | None
 
     if args.audit_command == "checkpoint":
         # Signed by the operator, never by the PEP: the component that writes
-        # the log must not be the one that attests to it.
-        checkpoint = sign_head(log, load_private_key(key_dir))
+        # the log must not be the one that attests to it. The attestation
+        # record lands in the log before the file is saved (append-then-save
+        # fails closed — see attest_head).
+        checkpoint = attest_head(log, load_private_key(key_dir))
         store.save(checkpoint)
         print(f"signed record {checkpoint.seq} ({checkpoint.hash[:12]}…)")
-        print("truncation back past this point is now detectable")
+        print("truncation back past this point is now detectable; "
+              "the checkpoint file itself is rollback-bound to the log")
         return 0
 
     if args.audit_command == "verify":
@@ -441,7 +551,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             return 1
         checkpoint = sign_head(log, load_private_key(key_dir))
         store.save(checkpoint)
-        stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
         archive = state_dir / f"audit-{stamp}.log"
         try:
             record = log.rotate(archive, checkpoint)
@@ -451,21 +561,40 @@ def cmd_audit(args: argparse.Namespace) -> int:
         # The stored checkpoint attested the archived file; attest the new
         # chain's head as well, or verify would fail until the operator
         # notices. The old signature is preserved inside the rotation record.
-        fresh = sign_head(log, load_private_key(key_dir))
+        fresh = attest_head(log, load_private_key(key_dir))
         store.save(fresh)
         print(f"sealed {record['body']['prev_seq']} records to {archive.name}")
         print(f"checkpoint: record {checkpoint.seq} signed; new chain continues it")
         return 0
 
-    records = list(log.records())
+    # Tolerant like the dashboard: tail is a viewer, not a verifier.
+    # Unreadable lines are skipped with a warning, not a traceback —
+    # `gate audit verify` is the command that judges integrity. scan()
+    # (not records()) so records past a mid-log tear still show, and
+    # the shared shape predicate so both viewers agree on what a
+    # record is.
+    records = []
+    skipped = 0
+    for _lineno, record in log.scan():
+        if record is None or not is_viewable_record(record):
+            skipped += 1
+            continue
+        records.append(record)
+    if skipped:
+        print(f"log contains {skipped} unreadable line(s); showing what "
+              f"parsed — run `gate audit verify` for the verdict",
+              file=sys.stderr)
     for record in records[-args.n :]:
         body = record["body"]
         marker = "!" if body.get("loud") else " "
         summary = ""
         if record["event"] == audit_mod.EVENT_DECISION:
-            decision = body.get("decision", {})
-            proposal = body.get("proposal", {})
-            summary = (f"{decision.get('effect','?'):<5} {decision.get('reason','')} "
+            # Nested leaves bypass the top-level gate: degrade per
+            # field rather than crash on tampered shapes.
+            decision = as_mapping(body.get("decision"))
+            proposal = as_mapping(body.get("proposal"))
+            summary = (f"{str(decision.get('effect','?')):<5} "
+                       f"{decision.get('reason','')} "
                        f"{proposal.get('tool','')} {proposal.get('target','')}")
         elif record["event"] == audit_mod.EVENT_EXECUTION:
             summary = f"ok={body.get('ok')} {json.dumps(body.get('summary', {}))[:120]}"
@@ -473,6 +602,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
             summary = f"{body.get('action')} {body.get('ticket_id')}"
         elif record["event"] == audit_mod.EVENT_SESSION:
             summary = f"{body.get('action')} {body.get('session_id')}"
+        elif record["event"] == audit_mod.EVENT_CHECKPOINT:
+            attested = as_mapping(body.get("checkpoint"))
+            summary = f"attested head {attested.get('seq')}"
         print(f"{marker} {record['seq']:>4}  {record['ts']}  "
               f"{record['event']:<10} {summary}")
     return 0
@@ -490,6 +622,71 @@ def _add_classifier_flags(parser: argparse.ArgumentParser) -> None:
                         help="enable the content_hazard lane with this Ollama guard "
                              "model (e.g. llama-guard3:1b); omitted means the "
                              "lane logs as not_consulted")
+
+
+def cmd_keys(args: argparse.Namespace) -> int:
+    """Retire the signing keypair and re-seal the audit log under the new one.
+
+    Order is the whole ceremony. First the log must verify under the OLD
+    public key — a broken chain, a corrupt checkpoint file, or a missing
+    checkpoint over a non-empty log aborts the rotation, because re-sealing
+    under a fresh key would bury that evidence. (Checkpoint first with
+    `gate audit checkpoint`; the old-key signature stays verifiable against
+    the retired public key in the backup directory.) Then the pair is moved
+    aside unparsed — rotation works even when the old private key is
+    unloadable, which is exactly when it is most needed — a rotation record
+    is appended, and the head is attested under the new key. Outstanding
+    tokens die by key mismatch: nothing to revoke.
+    """
+    key_dir, state_dir, _ = _paths(args)
+    log = AuditLog(state_dir / "audit.log")
+    store = CheckpointStore(state_dir / "audit.checkpoint")
+
+    current = log.verify()
+    if not current.ok:
+        print(f"refusing to rotate keys over a broken log: {current.detail}",
+              file=sys.stderr)
+        return 1
+    try:
+        old_public = load_public_key(key_dir)
+    except (OSError, ValueError) as exc:
+        print(f"refusing to rotate keys: the old public key is unreadable "
+              f"({exc}); restore it or re-init, then rotate", file=sys.stderr)
+        return 1
+    try:
+        checkpoint = store.load()
+    except CheckpointError as exc:
+        print(f"refusing to rotate keys: {exc}; repair and checkpoint first",
+              file=sys.stderr)
+        return 1
+    signed = verify_checkpoint(log, checkpoint, old_public)
+    if not signed.ok:
+        # The no-checkpoint detail already names the recovery command; only
+        # the corrupt-checkpoint cases need the hint appended.
+        hint = "" if checkpoint is None else "; repair and checkpoint first"
+        print(f"refusing to rotate keys: {signed.detail}{hint}",
+              file=sys.stderr)
+        return 1
+
+    # Fingerprint the old public key BEFORE the move: afterwards these bytes
+    # live only in the backup directory. Both fingerprints bind the rotation
+    # record to the exact keys it retired and minted.
+    old_pub_bytes = (key_dir / PUBLIC_KEY_NAME).read_bytes()
+    backup, _, _ = rotate_keypair(key_dir)
+    new_pub_bytes = (key_dir / PUBLIC_KEY_NAME).read_bytes()
+    log.append(
+        audit_mod.EVENT_KEY_ROTATION,
+        {"action": "rotated", "backup": backup.name,
+         "old_key_sha256": hashlib.sha256(old_pub_bytes).hexdigest(),
+         "new_key_sha256": hashlib.sha256(new_pub_bytes).hexdigest(),
+         "loud": True},
+    )
+    fresh = attest_head(log, load_private_key(key_dir))
+    store.save(fresh)
+    print(f"retired the old keypair to {backup.name}")
+    print(f"checkpoint: record {fresh.seq} re-sealed under the new key; "
+          f"tokens minted by the old key no longer validate")
+    return 0
 
 
 def cmd_session_revoke(args: argparse.Namespace) -> int:
@@ -529,7 +726,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
             log, CheckpointStore(state_dir / "audit.checkpoint").load(),
             load_public_key(key_dir),
         )
-    except CheckpointError as exc:
+    except (CheckpointError, ValueError) as exc:
+        # ValueError: verify_checkpoint's documented precondition — the log
+        # has unreadable lines, so no checkpoint verdict is possible. The
+        # dashboard still renders (that is its purpose on a damaged log);
+        # the checkpoint row reports unknown, not clean (G11 review F8).
         from .audit import VerifyResult
 
         checkpoint_result = VerifyResult(False, 0, None, str(exc))
@@ -627,6 +828,20 @@ def build_parser() -> argparse.ArgumentParser:
     a_tail.add_argument("-n", type=int, default=20)
     p_audit.set_defaults(func=cmd_audit)
 
+    p_keys = sub.add_parser("keys", help="manage the operator signing keypair")
+    keys_sub = p_keys.add_subparsers(dest="keys_command", required=True)
+    k_rot = keys_sub.add_parser(
+        "rotate",
+        help="retire the keypair and re-seal the audit log under the new one")
+    k_rot.description = (
+        "Retire the current signing keypair and mint a fresh one.\n\n"
+        "Tokens minted by the old key stop validating immediately (key\n"
+        "mismatch — there is nothing to revoke). The log must verify\n"
+        "under the old key first, so run `gate audit checkpoint` before\n"
+        "rotating; a broken chain or an unreadable checkpoint aborts the\n"
+        "rotation rather than burying the evidence.")
+    p_keys.set_defaults(func=cmd_keys)
+
     p_revoke = sub.add_parser("session-revoke",
                               help="pull a session or grant immediately")
     revoke_group = p_revoke.add_mutually_exclusive_group(required=True)
@@ -646,6 +861,12 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except PolicyError as exc:
         print(f"policy error: {exc}", file=sys.stderr)
+        return 2
+    except IsolationError as exc:
+        # An unsafe deployment (policy covering trusted state): fail closed
+        # with the paths named, not a traceback. Exit 2 like PolicyError —
+        # the operator must fix the layout, not retry.
+        print(f"isolation error: {exc}", file=sys.stderr)
         return 2
     except GrantError as exc:
         # Asking for more than the policy ceiling permits is an ordinary

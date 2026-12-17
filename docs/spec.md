@@ -34,8 +34,11 @@ clean evidence when it is attempted.
   validated (labels, finite scores, flag allowlist) and can only ever attach
   flags (`pep.py`, `interpreter/client.py`).
 - *The filesystem around the gate.* Symlink and hardlink planting, renames
-  under open handles. Countered by resolve-before-check, `O_NOFOLLOW`,
-  link-count checks, and the OS sandbox backstop.
+  under open handles. Countered by open-then-verify on the fd
+  (`S_ISREG` + `nlink == 1` + fd-path reverse lookup), `O_NOFOLLOW`,
+  truncate-after-verify, digest-pinned executables (fd-exec on Linux),
+  and the OS sandbox backstop (`tools/fs.py`, `tools/shell.py`,
+  `normalize.py`).
 
 **Trusted:**
 
@@ -48,8 +51,9 @@ clean evidence when it is attempted.
   are assumed reachable only over loopback; the interpreter refuses to bind
   anywhere else.
 
-**Assumptions:** single host, POSIX `flock`, one gate process per deployment
-(the rate limiter is in-memory; see §8), short-lived sessions (minutes).
+**Assumptions:** single host, POSIX `flock`, short-lived sessions
+(minutes). Session budgets are file-based and multi-process safe; the rate
+limiter is still in-memory per process (see §8).
 
 ## §3 Architecture
 
@@ -129,13 +133,16 @@ Decisions recorded when the questions were asked (see also the README):
 Decisions added by the hardening pass (each pinned by tests):
 
 - **Shell operands are in scope.** Authorizing `shell.exec` by binary alone
-  let an allowlisted binary exfiltrate anything its argv named — on macOS,
-  where the sandbox does not confine reads, the bytes came straight back.
-  Absolute operands and `cwd` must now satisfy the same two layers (policy
-  ceiling + session scope) as the target. Relative operands with a
-  separator need a scoped `cwd` to resolve against; without one they are
-  unreviewable and denied. One-shot grants bypass this by design — the
-  operator reviews the exact argv.
+  let an allowlisted binary exfiltrate anything its argv named. Every argv
+  token is now interpreted against a per-command grammar (`schemas.py`):
+  unknown commands and uninterpretable flags deny outright, and each
+  path the grammar finds must satisfy the same two layers (policy
+  ceiling + session scope) as the target — reads against the fs.read
+  side, writes against fs.write. Relative paths (bare names included)
+  need a scoped `cwd` to resolve against; without one they are
+  unreviewable and denied, as is a bare `ls` (which implicitly reads
+  `.`). One-shot grants bypass *scope* matching by design — the operator
+  reviews the exact argv — but never grammar validation.
 - **Checkpoints fail closed.** A missing checkpoint over records, or a
   corrupt checkpoint file, now fails verification instead of reporting
   "ok, advisory". The only log that verifies without a checkpoint is an
@@ -157,18 +164,69 @@ Decisions added by the hardening pass (each pinned by tests):
   reset; draining up to 1 MB makes the refusal deterministic. Absurd
   claims are still not drained.
 
+Decisions added by Mission 1, the security-assurance pass (evidence ledger
+`docs/evidence-ledger.md` carries the per-goal proofs; each item below is
+pinned by tests named there):
+
+- **Trusted state is guarded by overlap rejection, not by convention.**
+  Keys, state, policy and workspace must not overlap in either direction
+  (`isolation.py`, checked at every start and every execution); policy
+  must not be group/other-writable; keys must be owner-only at every
+  load. Genuine privilege separation (a uid-split signing broker)
+  remains a documented non-goal: what is achieved is same-uid DAC plus
+  sandboxing, honestly stated.
+- **Every execution runs under a per-action sandbox** derived from the
+  grant and clamped into session ceilings (`for_action`), on both
+  platforms — nothing executes under a standing deployment-wide spec
+  anymore. The built command/profile passes `preflight` before every
+  exec, and startup probes the *deployed* profile with errno-strict
+  positive and negative controls (`verify_deployed`), so a derivation
+  bug fails closed instead of failing open in production.
+- **Sessions carry budgets.** 10k actions / 256 MiB of writes by default,
+  reserved atomically per action in durable per-session files before the
+  PDP runs (denials spend: they write audit records). Outputs stream
+  through 64 KiB caps with kill, reads truncate at a 16 MiB ceiling, and
+  rlimits backstop the child — resource exhaustion is a denial, not a
+  crash.
+- **Checkpoints are rollback-bound to the log.** Each checkpoint appends
+  a signed attestation record; verification fails when the checkpoint
+  file is older than the log's latest attestation. `keys rotate` is a
+  ceremony (refuses over broken evidence, preserves the old pair
+  unparsed, re-attests) rather than a file swap. File and log rolled
+  back *together* stays undetectable — that needs an external anchor.
+- **The log redacts at one choke point.** JWT shapes, PEM-private blocks
+  and key=value secrets are scrubbed from copies of every audited body
+  (precision over recall, pinned limits); tickets stay byte-exact for
+  operator review and digests still bind true bytes.
+- **Dispatch is total; viewers degrade.** Every ledger fault (missing,
+  undecodable, unrecordable, non-regular) has documented fail-closed
+  semantics — nothing tracebacks out of dispatch. The dashboard and
+  `tail` render what parses and count what does not, under a shared
+  record-shape predicate; `verify` remains the only verdict.
+- **Authorship of bytes is explicit.** `from_dict` drops any supplied
+  executable digest (the model must not bless its own bytes); only the
+  parent→child pipe carries gate-generated digests. Unknown tools,
+  flags and binaries deny by default at every layer.
+
 ## §8 Residual risks
 
 Stated plainly, with where each stands:
 
-- **Parent-directory TOCTOU.** `O_NOFOLLOW` + fd checks close the leaf;
-  a parent swapped in the check-use window is not caught in-process. The
-  OS sandbox backstops *writes* on both platforms; reads are backstopped
-  on Linux only. Component-wise `openat` remains the principled fix.
-- **macOS reads unconfined at the OS layer.** Documented on
-  `SandboxExecBackend.confines_reads` with the failed investigation. The
-  PDP's operand scoping (above) is the compensating control for the
-  demonstrated bypass; a PDP bug on macOS still leaks reads.
+- **Parent-directory TOCTOU — CLOSED (Mission 1, G04).** Open-then-verify
+  on the fd (`S_ISREG` + `nlink == 1` + fd-path reverse lookup via
+  `/proc/self/fd` / `F_GETPATH`) proves the opened file still lives at
+  the authorized name, closing the parent→symlink window `O_NOFOLLOW`
+  cannot see. Component-wise `openat` was considered and rejected:
+  identical escape-boundary coverage, so the simpler primitive wins.
+  Stated remainder: content-at-same-name swaps (µs window, no escape
+  from authorized names, same-uid active racer required).
+- **macOS reads unconfined at the OS layer — CLOSED (Mission 1, G03).**
+  The narrowed-reads profile (`/` anchor + metadata-only ancestors +
+  per-tree allows) confines reads; `confines_reads = True` on both
+  backends, proven by `verify()` probes and the unconditional
+  independence test on both platforms. The earlier "not expressible"
+  conclusion was wrong at exactly one point (startup reads `/` itself,
+  covered by `(literal "/")`) — see the evidence ledger.
 - **Post-checkpoint truncation window.** Records after the last checkpoint
   are unattested. Irreducible in-file; close it with checkpoint frequency
   or remote anchoring.
@@ -189,9 +247,13 @@ Stated plainly, with where each stands:
 - **Compromised classifier service.** Can emit the one flag it is
   allowlisted for (`jailbreak_pattern`) at will — review spam, not
   authorization influence. Effect is structurally unreachable.
-- **Binary swap between check and exec.** A local filesystem attacker can
-  replace an allowlisted binary after normalization. Out of the modeled
-  threat (§2); would need verified boot / signed binaries to close.
+- **Binary swap between check and exec — CLOSED on Linux, µs remainder
+  on macOS (Mission 1, G04).** Normalize pins the sha256 of the resolved
+  binary bytes (`proposal.exec_digest`, part of the grant digest); exec
+  re-opens and re-hashes. Linux executes the hashed fd itself
+  (`/proc/self/fd/N`) — no name left to race. macOS re-executes the
+  verified path (`exec_method: verified-path`), leaving a stated µs
+  window (fd-exec would give up per-binary exec gating).
 
 ## §9 Incident case notes
 

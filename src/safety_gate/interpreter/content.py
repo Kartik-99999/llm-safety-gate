@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .jailbreak import BENIGN, CONTENT_HAZARD, Signal, unavailable
-from .lanes import CONTENT_HAZARD as LANE, RISK_FLAG
+from .lanes import CONTENT_HAZARD as LANE
+from .lanes import RISK_FLAG
 
 DEFAULT_MODEL = "llama-guard3:1b"
 DEFAULT_HOST = "http://localhost:11434"
@@ -156,7 +157,9 @@ class LlamaGuardOllamaClassifier:
             "keep_alive": "30m",
             "options": {"temperature": 0},
         }).encode()
-        request = urllib.request.Request(
+        # Operator-configured Ollama host (default loopback); the model lane
+        # is advisory-only and fails closed to not_consulted (S310).
+        request = urllib.request.Request(  # noqa: S310
             f"{self.host}/api/chat",
             data=payload,
             headers={"Content-Type": "application/json"},

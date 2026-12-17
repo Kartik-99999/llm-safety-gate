@@ -24,7 +24,7 @@ from typing import Any
 from .interpreter.client import InterpreterClient
 from .interpreter.content import ContentClassifier
 from .interpreter.jailbreak import Signal, not_consulted
-from .interpreter.lanes import ALL_LANES, CONTENT_HAZARD, JAILBREAK
+from .interpreter.lanes import CONTENT_HAZARD, JAILBREAK
 from .interpreter.ratelimit import FlagRateLimiter, RateVerdict
 from .pep import GateResponse, PolicyEnforcementPoint
 
@@ -140,7 +140,7 @@ class Watcher:
         endpoint: str | None,
         timeout: float = 2.0,
         rate_limiter: FlagRateLimiter | None = None,
-    ) -> "Watcher":
+    ) -> Watcher:
         """`endpoint=None` builds a Watcher with the lane deliberately unwired."""
         client = InterpreterClient(endpoint, timeout=timeout) if endpoint else None
         return cls(gate, interpreter=client, rate_limiter=rate_limiter)

@@ -15,11 +15,10 @@ import os
 import stat
 
 import pytest
+from conftest import ALLOWED_BIN
 
 from safety_gate.decision import DenyReason
 from safety_gate.pep import AuditWriteFailure
-
-from conftest import ALLOWED_BIN
 
 
 def _break_log(harness, exc=None):

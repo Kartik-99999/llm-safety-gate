@@ -24,8 +24,6 @@ from safety_gate.decision import DenyReason, Effect
 from safety_gate.interpreter import FlagRateLimiter
 from safety_gate.interpreter.jailbreak import StubClassifier
 
-from conftest import ALLOWED_BIN
-
 # Scores spanning certain-benign to certain-attack.
 SCORES = [0.0, 0.01, 0.5, 0.9, 0.99, 1.0]
 
@@ -157,7 +155,11 @@ def test_an_unavailable_classifier_does_not_block_anything(harness):
 def test_an_unavailable_classifier_does_not_read_as_benign(harness):
     """The other half: 'we did not look' must not be recorded as 'we looked
     and it was fine'."""
-    from safety_gate.interpreter.jailbreak import BENIGN, UNAVAILABLE, unavailable
+    from safety_gate.interpreter.jailbreak import (
+        BENIGN,
+        UNAVAILABLE,
+        unavailable,
+    )
 
     signal = unavailable("service down")
     assert signal.label == UNAVAILABLE != BENIGN

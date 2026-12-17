@@ -304,7 +304,8 @@ def test_the_service_refuses_a_non_loopback_bind():
         loaded = True
 
     with pytest.raises(ValueError, match="loopback"):
-        build_server(host="0.0.0.0", port=0, classifier=C())
+        # The address is never bound; the test asserts refusal (S104).
+        build_server(host="0.0.0.0", port=0, classifier=C())  # noqa: S104
     with pytest.raises(ValueError, match="loopback"):
         build_server(host="example.com", port=0, classifier=C())
 
@@ -313,5 +314,5 @@ def test_the_service_cli_refuses_a_non_loopback_host(capsys):
     from safety_gate.interpreter.service import main
 
     with pytest.raises(SystemExit) as exc:
-        main(["--host", "0.0.0.0"])
+        main(["--host", "0.0.0.0"])  # noqa: S104 - asserts refusal, never binds
     assert exc.value.code == 2

@@ -10,25 +10,22 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-import jwt
 import pytest
+from conftest import DENIED_BIN
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from safety_gate.decision import DenyReason
 from safety_gate.keys import ensure_keypair, load_private_key, load_public_key
 from safety_gate.policy import TargetMatcher
 from safety_gate.tokens import (
     ISSUER,
+    GrantError,
     ScopeEntry,
     SpendLedger,
-    GrantError,
     mint_oneshot_token,
     mint_session_token,
     verify_token,
 )
-
-from conftest import ALLOWED_BIN, DENIED_BIN
 
 
 def test_mint_and_verify_roundtrip(harness):
@@ -134,8 +131,8 @@ def test_algorithm_confusion_is_rejected(harness, tmp_path):
 
     Pinning `algorithms=["EdDSA"]` in verify_token is what stops it.
     """
-    import hmac
     import hashlib
+    import hmac
     import json
 
     pub_pem = load_public_key(tmp_path / "keys").public_bytes(
@@ -166,7 +163,8 @@ def test_tampered_payload_is_rejected(harness):
     """Widening the scope by editing the payload breaks the signature."""
     token = harness.session_token()
     header, payload, sig = token.split(".")
-    import base64, json
+    import base64
+    import json
 
     def b64d(s: str) -> bytes:
         return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
@@ -227,9 +225,8 @@ def test_a_revoked_session_is_refused(harness):
 
 
 def test_revoking_one_grant_leaves_the_session_working(harness):
-    from safety_gate.tokens import mint_session_token, verify_token
     from safety_gate.policy import TargetMatcher
-    from safety_gate.tokens import ScopeEntry
+    from safety_gate.tokens import ScopeEntry, mint_session_token, verify_token
 
     scopes = [ScopeEntry("fs.read", TargetMatcher(under=(harness.workspace,)))]
     token_a, _ = mint_session_token(harness.policy, scopes, harness.private_key)

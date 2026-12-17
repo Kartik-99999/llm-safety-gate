@@ -9,8 +9,9 @@ than a convention: there is exactly one caller, `pep.dispatch`.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from ..proposal import ToolProposal
 

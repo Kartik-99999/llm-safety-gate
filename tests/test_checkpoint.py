@@ -14,8 +14,6 @@ is closed.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from safety_gate.audit import (
@@ -209,7 +207,6 @@ def test_truncating_only_unattested_records_is_still_undetectable(log, keys):
 def test_rotate_seals_and_continues_the_chain(tmp_path, keys):
     """Rotation archives under a fresh signature and starts a new chain
     linked to the sealed head. Both files verify independently."""
-    import json as _json
 
     from safety_gate.audit import EVENT_ROTATION, AuditLog
 

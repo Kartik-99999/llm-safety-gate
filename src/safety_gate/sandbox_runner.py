@@ -26,7 +26,11 @@ from .proposal import ToolProposal
 
 def run_job(job: dict[str, Any]) -> dict[str, Any]:
     try:
-        proposal = ToolProposal.from_dict(job["proposal"])
+        # from_parent_dict, not from_dict: this job came over the pipe from
+        # the gate parent, which normalized it and (for shell.exec) pinned
+        # the binary digest. The exec tool needs that digest to re-verify
+        # at use; from_dict would drop it as untrusted input.
+        proposal = ToolProposal.from_parent_dict(job["proposal"])
     except (KeyError, ValueError) as exc:
         return {"ok": False, "error": f"unusable job: {exc}", "summary": {}, "output": ""}
 

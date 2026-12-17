@@ -8,16 +8,16 @@ Keeping them separated by an inert value is what makes the boundary auditable.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class Effect(str, Enum):
+class Effect(StrEnum):
     ALLOW = "allow"
     DENY = "deny"
 
 
-class DenyReason(str, Enum):
+class DenyReason(StrEnum):
     """Machine-readable denial codes.
 
     These are stable strings because the audit log is meant to be aggregated
@@ -36,6 +36,7 @@ class DenyReason(str, Enum):
     GRANT_EXPIRED = "grant_expired"
     GRANT_SPENT = "grant_spent"
     GRANT_REVOKED = "grant_revoked"      # operator pulled this session/grant
+    SESSION_BUDGET_EXHAUSTED = "session_budget_exhausted"  # out of actions/bytes; mint a new session
     DIGEST_MISMATCH = "digest_mismatch"
     NORMALIZATION_FAILED = "normalization_failed"
     INTERNAL_ERROR = "internal_error"          # fail-closed catch-all
@@ -82,6 +83,11 @@ class Decision:
     detail: str = ""
     matched_rule: str | None = None
     matched_scope: dict[str, Any] | None = None
+    # The command grammar that interpreted this shell action's argv (G05),
+    # e.g. "ls". None for non-shell actions and for denials that never
+    # reached grammar validation. The audit record needs it: "which
+    # grammar authorized this" is otherwise unanswerable six months later.
+    matched_schema: str | None = None
     obligations: dict[str, int] = field(default_factory=dict)
     flags: tuple[str, ...] = field(default_factory=tuple)
 
@@ -105,6 +111,7 @@ class Decision:
             "detail": self.detail,
             "matched_rule": self.matched_rule,
             "matched_scope": self.matched_scope,
+            "matched_schema": self.matched_schema,
             "obligations": dict(self.obligations),
             "flags": list(self.flags),
         }

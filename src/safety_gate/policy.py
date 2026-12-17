@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,14 @@ DEFAULT_SESSION_TTL = 900
 DEFAULT_ESCALATION_TTL = 300
 MAX_SESSION_TTL = 3600
 MAX_ESCALATION_TTL = 900
+
+# Per-session execution budgets (G06): a cap on actions bounds audit growth
+# (~1KB/action) and file count (no mkdir tool, but empty writes create);
+# a cap on written bytes bounds workspace growth. Defaults are generous
+# (real sessions use hundreds of actions and megabytes); tune via
+# `defaults:` — an explicit huge value is the operator's choice.
+DEFAULT_MAX_ACTIONS_PER_SESSION = 10_000
+DEFAULT_MAX_WRITE_BYTES_PER_SESSION = 256 * 1024 * 1024
 
 _VERSION_SUFFIX = re.compile(r"[\d.]+$")
 
@@ -116,7 +125,7 @@ class TargetMatcher:
         return out
 
     @classmethod
-    def from_dict(cls, raw: Any, where: str) -> "TargetMatcher":
+    def from_dict(cls, raw: Any, where: str) -> TargetMatcher:
         if not isinstance(raw, dict):
             raise PolicyError(f"{where}: target must be a mapping")
         unknown = set(raw) - {"exact", "under"}
@@ -172,6 +181,8 @@ class Policy:
     rules: tuple[Rule, ...]
     session_ttl_seconds: int
     escalation_ttl_seconds: int
+    max_actions_per_session: int = DEFAULT_MAX_ACTIONS_PER_SESSION
+    max_write_bytes_per_session: int = DEFAULT_MAX_WRITE_BYTES_PER_SESSION
     source: Path | None = None
 
     def rules_for(self, tool: str) -> tuple[Rule, ...]:
@@ -299,12 +310,35 @@ def load_policy(path: str | Path) -> Policy:
     """Parse and validate. Any problem is fatal — the gate does not start on a
     policy it only partly understands."""
     path = Path(path)
+    # Integrity before parsing: the ceiling must not be writable by anyone but
+    # its owner, or any local user can escalate every agent on the box. Checked
+    # at every load (init writes 0644 via umask; a later chmod is refused).
+    # Ownership beyond that is deliberately NOT checked: a root-owned
+    # read-only policy is a legitimate hardened setup, and refusing it would
+    # push operators toward policies the gate uid can rewrite.
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError as exc:
+        raise PolicyError(f"policy file not found: {path}") from exc
+    except OSError as exc:
+        raise PolicyError(f"cannot stat policy file {path}: {exc}") from exc
+    if mode & 0o022:
+        raise PolicyError(
+            f"policy file {path} is group/other-writable (mode {mode:04o}): "
+            "any local user could rewrite the ceiling. chmod it to 0644 or "
+            "tighter and re-run."
+        )
     try:
         raw = yaml.safe_load(path.read_text())
     except FileNotFoundError as exc:
         raise PolicyError(f"policy file not found: {path}") from exc
     except yaml.YAMLError as exc:
         raise PolicyError(f"policy file is not valid YAML: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # Unreadable or non-UTF8 bytes: fatal like any other policy
+        # problem, and as a PolicyError like them — never a bare codec
+        # or permission traceback out of startup.
+        raise PolicyError(f"cannot read policy file {path}: {exc}") from exc
 
     if not isinstance(raw, dict):
         raise PolicyError("policy file must contain a mapping at the top level")
@@ -319,7 +353,10 @@ def load_policy(path: str | Path) -> Policy:
     defaults = raw.get("defaults") or {}
     if not isinstance(defaults, dict):
         raise PolicyError("defaults: must be a mapping")
-    unknown = set(defaults) - {"session_ttl_seconds", "escalation_ttl_seconds"}
+    unknown = set(defaults) - {
+        "session_ttl_seconds", "escalation_ttl_seconds",
+        "max_actions_per_session", "max_write_bytes_per_session",
+    }
     if unknown:
         raise PolicyError(f"defaults: unknown keys {sorted(unknown)}")
 
@@ -332,6 +369,15 @@ def load_policy(path: str | Path) -> Policy:
         defaults.get("escalation_ttl_seconds", DEFAULT_ESCALATION_TTL),
         "defaults.escalation_ttl_seconds",
         MAX_ESCALATION_TTL,
+    )
+    max_actions = _positive_int(
+        defaults.get("max_actions_per_session", DEFAULT_MAX_ACTIONS_PER_SESSION),
+        "defaults.max_actions_per_session",
+    )
+    max_write_bytes = _positive_int(
+        defaults.get("max_write_bytes_per_session",
+                     DEFAULT_MAX_WRITE_BYTES_PER_SESSION),
+        "defaults.max_write_bytes_per_session",
     )
 
     rules_raw = raw.get("rules")
@@ -350,5 +396,7 @@ def load_policy(path: str | Path) -> Policy:
         rules=tuple(rules),
         session_ttl_seconds=session_ttl,
         escalation_ttl_seconds=escalation_ttl,
+        max_actions_per_session=max_actions,
+        max_write_bytes_per_session=max_write_bytes,
         source=path,
     )

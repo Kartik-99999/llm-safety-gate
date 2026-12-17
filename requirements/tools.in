@@ -1,0 +1,5 @@
+# CI/supply-chain tool pins (floors; the .lock is the truth).
+ruff>=0.17
+mypy>=2.4
+pip-audit>=2.9
+cyclonedx-bom>=8

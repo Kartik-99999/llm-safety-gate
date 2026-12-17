@@ -22,8 +22,6 @@ PDP had stopped working.
 
 from __future__ import annotations
 
-import json
-import os
 import unicodedata
 from pathlib import Path
 
@@ -209,7 +207,7 @@ def test_the_corpus_actually_exercises_both_outcomes(prepared):
     token = harness.session_token()
 
     allowed = denied = 0
-    for label, target in _targets(harness.workspace, harness.outside):
+    for _label, target in _targets(harness.workspace, harness.outside):
         response = harness.gate.dispatch(
             {"tool": "fs.write", "target": target, "args": {"content": "c"}}, token
         )

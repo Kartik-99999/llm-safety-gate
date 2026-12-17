@@ -20,14 +20,12 @@ the agent — the same rule as everything else that touches the Validator.
 from __future__ import annotations
 
 import html
-import json
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-from .audit import AuditLog, VerifyResult
+from .audit import AuditLog, VerifyResult, as_mapping, is_viewable_record
 from .interpreter.lanes import ALL_LANES, DESCRIPTION, RISK_FLAG
 
 MAX_RECENT = 25
@@ -40,6 +38,11 @@ class Summary:
     verified: bool
     verify_detail: str
     records: int = 0
+    # Lines that could not be parsed at all (torn writes, garbage). Counted
+    # and skipped, never fatal: losing the whole view exactly when the log
+    # is damaged would blind the operator during the incident they most
+    # need it for. `records` counts only lines that parsed.
+    unreadable_lines: int = 0
     allows: int = 0
     denies: int = 0
     loud: int = 0
@@ -85,11 +88,26 @@ def summarize(
     hours: list[str] = []
     seen_hours: set[str] = set()
     lane_states: dict[str, Counter] = {lane: Counter() for lane in ALL_LANES}
+    # Bounded DURING iteration: appending every loud record and slicing at
+    # the end holds the whole loud history in memory (~GBs for a long log).
+    recent: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT)
 
-    for record in log.records():
+    # Tolerant iteration over scan(): records() is strict by design (a
+    # forensic reader must not silently skip evidence), but this is a
+    # viewer — an unreadable line is counted and skipped so the page
+    # still renders its (already red) chain headline and every readable
+    # record, including records PAST a mid-log tear.
+    for _lineno, record in log.scan():
+        if record is None or not is_viewable_record(record):
+            # Undecodable, or parses as JSON but is not a record (`0`,
+            # `[]`, `{}`, a mapping with adversarial leaves at top
+            # level): counted like an unreadable line. Shared predicate
+            # with tail so both viewers agree on what a record is.
+            summary.unreadable_lines += 1
+            continue
         summary.records += 1
         event = record.get("event")
-        body = record.get("body") or {}
+        body = record.get("body")
         hour = _hour_bucket(record.get("ts", ""))
         if hour and hour not in seen_hours:
             seen_hours.add(hour)
@@ -99,9 +117,12 @@ def summarize(
             summary.loud += 1
 
         if event == "decision":
-            decision = body.get("decision") or {}
+            # Nested leaves are NOT covered by the top-level gate: a
+            # tampered line can be writer-shaped above with adversarial
+            # values below (`"decision": "x"`). Degrade per field.
+            decision = as_mapping(body.get("decision"))
             effect = decision.get("effect")
-            proposal = body.get("proposal") or {}
+            proposal = as_mapping(body.get("proposal"))
             if effect == "allow":
                 summary.allows += 1
             else:
@@ -113,15 +134,25 @@ def summarize(
             if proposal.get("tool"):
                 summary.tools[str(proposal["tool"])] += 1
 
-            for lane, signal in (body.get("signals") or {}).items():
+            for lane, signal in as_mapping(body.get("signals")).items():
+                signal = as_mapping(signal)
                 if lane not in lane_states:
                     lane_states[lane] = Counter()
                 lane_states[lane][str(signal.get("label", "?"))] += 1
-                if RISK_FLAG.get(lane) in (signal.get("flags") or []):
+                signal_flags = signal.get("flags")
+                if (isinstance(signal_flags, list)
+                        and RISK_FLAG.get(lane) in signal_flags):
                     summary.lane_fired[lane] += 1
 
             if body.get("loud"):
-                summary.recent_loud.append(
+                decision_flags = decision.get("flags")
+                recent_loud_flags = (
+                    [str(f) for f in decision_flags
+                     if f != "lane_not_consulted"]
+                    if isinstance(decision_flags, list)
+                    else []
+                )
+                recent.append(
                     {
                         "seq": record.get("seq"),
                         "ts": record.get("ts", ""),
@@ -129,10 +160,7 @@ def summarize(
                         "reason": decision.get("reason", ""),
                         "tool": proposal.get("tool", ""),
                         "target": proposal.get("target", ""),
-                        "flags": [
-                            f for f in (decision.get("flags") or [])
-                            if f != "lane_not_consulted"
-                        ],
+                        "flags": recent_loud_flags,
                         "session": body.get("session_id", ""),
                     }
                 )
@@ -150,7 +178,7 @@ def summarize(
     summary.heat = dict(heat)
     summary.hours = hours
     summary.lane_states = lane_states
-    summary.recent_loud = summary.recent_loud[-MAX_RECENT:][::-1]
+    summary.recent_loud = list(recent)[::-1]
     return summary
 
 
@@ -203,6 +231,12 @@ def render_html(summary: Summary, title: str = "Safety gate — audit") -> str:
             if summary.verified
             else "<p class=\"warn\">Every figure below is derived from this log. "
             "While the chain does not verify, treat them as unreliable.</p>"
+        )
+        + (
+            ""
+            if not summary.unreadable_lines
+            else f"<p class=\"warn\">{summary.unreadable_lines} log line(s) "
+            "could not be parsed and were excluded from every figure below.</p>"
         )
         + "</div></section>"
     )
@@ -285,7 +319,8 @@ def render_html(summary: Summary, title: str = "Safety gate — audit") -> str:
     # Lane activity. One series over four categories -> no legend; the row
     # labels name it, and every value is directly labeled.
     parts.append("<section><h2>Classifier lanes</h2>")
-    lane_peak = max((summary.lane_fired.get(l, 0) for l in ALL_LANES), default=0)
+    lane_peak = max(
+        (summary.lane_fired.get(lane, 0) for lane in ALL_LANES), default=0)
     parts.append('<table class="lanes"><tbody>')
     for lane in ALL_LANES:
         fired = summary.lane_fired.get(lane, 0)
@@ -314,7 +349,7 @@ def render_html(summary: Summary, title: str = "Safety gate — audit") -> str:
         for row in summary.recent_loud:
             effect_cls = "deny" if row["effect"] != "allow" else "allow"
             parts.append(
-                f'<tr><td>{row["seq"]}</td><td>{html.escape(row["ts"])}</td>'
+                f'<tr><td>{row["seq"]}</td><td>{html.escape(str(row["ts"]))}</td>'
                 f'<td class="{effect_cls}">{html.escape(str(row["effect"]))}</td>'
                 f'<td>{html.escape(str(row["reason"]))}</td>'
                 f'<td>{html.escape(str(row["tool"]))}</td>'
@@ -337,6 +372,9 @@ def render_text(summary: Summary) -> str:
     out.append(f"{mark}chain {'intact' if summary.verified else 'BROKEN'} — {summary.verify_detail}")
     if not summary.verified:
         out.append("   figures below are derived from this log and are unreliable")
+    if summary.unreadable_lines:
+        out.append(f"!! {summary.unreadable_lines} log line(s) could not be parsed "
+                   f"and were excluded from every figure below")
     if summary.checkpoint_ok is None:
         out.append(".. checkpoint not checked")
     elif summary.checkpoint_ok:
